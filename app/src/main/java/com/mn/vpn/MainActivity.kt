@@ -1,6 +1,9 @@
 package com.mn.vpn
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -8,12 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
@@ -60,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,15 +68,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.mn.vpn.model.DnsShieldMode
-import com.mn.vpn.model.VpnGateways
 import com.mn.vpn.model.VpnStatus
 import com.mn.vpn.ui.VpnViewModel
 import java.util.Locale
@@ -100,12 +102,38 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.uiState.collectAsState()
             var showCustomConfigDialog by remember { mutableStateOf(false) }
             var showSecurityDialog by remember { mutableStateOf(false) }
+            val lifecycleOwner = LocalLifecycleOwner.current
+
+            // Zero-battery background awareness: halt all UI/stats timers when screen off or backgrounded
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> viewModel.setUiForeground(true)
+                        Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> viewModel.setUiForeground(false)
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            val notifPermLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) {
+                viewModel.connect()
+            }
 
             val vpnPermLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.StartActivityForResult()
             ) { result ->
                 if (result.resultCode == Activity.RESULT_OK) {
-                    viewModel.connect()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        viewModel.connect()
+                    }
                 }
             }
 
@@ -113,6 +141,10 @@ class MainActivity : ComponentActivity() {
                 val prep = viewModel.prepareVpnPermission()
                 if (prep != null) {
                     vpnPermLauncher.launch(prep)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else {
                     viewModel.connect()
                 }
@@ -129,17 +161,16 @@ class MainActivity : ComponentActivity() {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(listOf(Color(0xFF091124), BgDark))
-                        )
+                        .background(Brush.verticalGradient(listOf(Color(0xFF091124), BgDark)))
                         .statusBarsPadding()
+                        .navigationBarsPadding()
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         // Top App Bar
                         Row(
@@ -169,15 +200,24 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         text = "MN Secure VPN",
                                         color = Color.White,
-                                        fontSize = 20.sp,
+                                        fontSize = 19.sp,
                                         fontWeight = FontWeight.Black
                                     )
-                                    Text(
-                                        text = "WireGuard Encrypted • 100% Ad-Free",
-                                        color = GreenSafe,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Default.BatterySaver,
+                                            contentDescription = null,
+                                            tint = GreenSafe,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "0% Idle Battery • Zero Ads • Auto + Global",
+                                            color = GreenSafe,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
 
@@ -199,7 +239,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // Big Animated Connect Shield Hero
+                        // Connect Shield Card (Zero-GPU static ring when idle/connected!)
                         val isConnected = state.status == VpnStatus.CONNECTED
                         val isBusy = state.status == VpnStatus.CONNECTING || state.status == VpnStatus.PROVISIONING
                         val ringColor by animateColorAsState(
@@ -212,30 +252,18 @@ class MainActivity : ComponentActivity() {
                             label = "ringColor"
                         )
 
-                        val pulseAnim = rememberInfiniteTransition(label = "vpn_pulse")
-                        val pulseScale by pulseAnim.animateFloat(
-                            initialValue = 1.0f,
-                            targetValue = if (isConnected || isBusy) 1.08f else 1.02f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(1300, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "pulseScale"
-                        )
-
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(24.dp))
+                                .clip(RoundedCornerShape(22.dp))
                                 .background(CardDark)
-                                .border(1.dp, ringColor.copy(alpha = 0.4f), RoundedCornerShape(24.dp))
-                                .padding(vertical = 22.dp, horizontal = 16.dp),
+                                .border(1.dp, ringColor.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
+                                .padding(vertical = 18.dp, horizontal = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(144.dp)
-                                    .scale(pulseScale)
+                                    .size(132.dp)
                                     .clip(CircleShape)
                                     .background(ringColor.copy(alpha = 0.14f))
                                     .border(3.dp, ringColor, CircleShape)
@@ -247,7 +275,7 @@ class MainActivity : ComponentActivity() {
                                 if (isBusy) {
                                     CircularProgressIndicator(
                                         color = ringColor,
-                                        modifier = Modifier.size(54.dp),
+                                        modifier = Modifier.size(50.dp),
                                         strokeWidth = 4.dp
                                     )
                                 } else {
@@ -256,7 +284,7 @@ class MainActivity : ComponentActivity() {
                                             imageVector = Icons.Default.PowerSettingsNew,
                                             contentDescription = "Connect VPN",
                                             tint = ringColor,
-                                            modifier = Modifier.size(48.dp)
+                                            modifier = Modifier.size(44.dp)
                                         )
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
@@ -269,28 +297,30 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(14.dp))
+                            Spacer(modifier = Modifier.height(12.dp))
 
                             Text(
                                 text = when (state.status) {
                                     VpnStatus.CONNECTED -> "PROTECTED • IP CHANGED"
-                                    VpnStatus.PROVISIONING -> "GENERATING ENCRYPTED KEYS..."
-                                    VpnStatus.CONNECTING -> "CONNECTING TUNNEL..."
+                                    VpnStatus.PROVISIONING -> "FINDING FASTEST SERVER..."
+                                    VpnStatus.CONNECTING -> "ESTABLISHING ENCRYPTED TUNNEL..."
                                     VpnStatus.ERROR -> "CONNECTION ERROR"
                                     VpnStatus.DISCONNECTED -> "NOT PROTECTED"
                                 },
                                 color = ringColor,
-                                fontSize = 15.sp,
+                                fontSize = 14.5.sp,
                                 fontWeight = FontWeight.Black
                             )
                             Text(
                                 text = if (isConnected) {
-                                    "Duration: ${formatDuration(state.elapsedSeconds)} • ${state.selectedGateway.name}"
+                                    "Duration: ${formatDuration(state.elapsedSeconds)} • ${state.activeNodeLabel.ifBlank { state.selectedGateway.name }}"
                                 } else {
                                     state.statusNote
                                 },
                                 color = Color(0xFF94A3B8),
-                                fontSize = 12.sp
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
 
                             state.errorMessage?.let { err ->
@@ -310,7 +340,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             if (isConnected) {
-                                Spacer(modifier = Modifier.height(14.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceEvenly
@@ -353,9 +383,9 @@ class MainActivity : ComponentActivity() {
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = if (isConnected) "Protected VPN Public IP" else "Your Current Public IP",
+                                            text = if (isConnected) "Active VPN Public IP" else "Your Current Public IP",
                                             color = Color.White,
-                                            fontSize = 14.sp,
+                                            fontSize = 13.5.sp,
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
@@ -372,11 +402,11 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
 
-                                Spacer(modifier = Modifier.height(6.dp))
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = state.publicIpInfo.ip,
                                     color = if (isConnected) GreenSafe else CyanGlow,
-                                    fontSize = 20.sp,
+                                    fontSize = 19.sp,
                                     fontWeight = FontWeight.Black
                                 )
                                 val locText = listOf(state.publicIpInfo.city, state.publicIpInfo.country, state.publicIpInfo.isp)
@@ -386,7 +416,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         text = locText,
                                         color = Color(0xFF94A3B8),
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -394,7 +424,7 @@ class MainActivity : ComponentActivity() {
                                 if (isConnected && state.originalIp.isNotBlank() && state.originalIp != state.publicIpInfo.ip && state.publicIpInfo.isLoaded) {
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text(
-                                        text = "Original IP (${state.originalIp}) hidden securely!",
+                                        text = "Real IP (${state.originalIp}) hidden • Country Active!",
                                         color = GreenSafe,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold
@@ -407,7 +437,7 @@ class MainActivity : ComponentActivity() {
                         Text(
                             text = "Encrypted DNS Shield",
                             color = Color(0xFF94A3B8),
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -463,28 +493,45 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // High-Speed Encrypted Gateways
+                        // Live Country & Auto Gateways
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Encrypted VPN Gateways",
+                                text = "Select Country or Auto (${state.gateways.size})",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            Text(
-                                text = if (state.useCustomConfig) "Using Custom .conf" else "Free Turbo WARP",
-                                color = CyanGlow,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !state.isLoadingServers) {
+                                        viewModel.refreshServerDirectory(forceRefresh = true)
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Refresh Countries",
+                                    tint = CyanGlow,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (state.isLoadingServers) "Updating..." else "Refresh List",
+                                    color = CyanGlow,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
 
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            VpnGateways.builtIn.forEach { gw ->
+                            state.gateways.forEach { gw ->
                                 val selected = !state.useCustomConfig && state.selectedGateway.id == gw.id
                                 Surface(
                                     modifier = Modifier
@@ -495,11 +542,11 @@ class MainActivity : ComponentActivity() {
                                     border = BorderStroke(1.dp, if (selected) GreenSafe else Color(0xFF1F2937))
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                             Text(text = gw.flagEmoji, fontSize = 24.sp)
                                             Spacer(modifier = Modifier.width(12.dp))
                                             Column {
@@ -507,12 +554,16 @@ class MainActivity : ComponentActivity() {
                                                     text = gw.name,
                                                     color = Color.White,
                                                     fontSize = 14.sp,
-                                                    fontWeight = FontWeight.Bold
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
                                                     text = "${gw.region} • ${gw.protocolLabel}",
                                                     color = Color(0xFF94A3B8),
-                                                    fontSize = 11.sp
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         }
@@ -554,11 +605,11 @@ class MainActivity : ComponentActivity() {
                         title = { Text("MN Secure VPN Protection", fontWeight = FontWeight.Bold) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                SecuritySpecRow("Encryption", "WireGuard ChaCha20-Poly1305")
-                                SecuritySpecRow("Key Exchange", "Curve25519 (On-Device Keys)")
+                                SecuritySpecRow("Multi-Country Engine", "OpenVPN 3 C++ (Live Relay Auto-Failover)")
+                                SecuritySpecRow("Turbo Engine", "WireGuard ChaCha20 (Curve25519)")
+                                SecuritySpecRow("Battery Mode", "0% Idle Keepalive • No Background Loops")
                                 SecuritySpecRow("Ads & Trackers", "0 Ads • 0 Trackers (100% Clean)")
                                 SecuritySpecRow("Storage / Contacts", "NOT Requested")
-                                SecuritySpecRow("Tunnel Engine", "Official WireGuard GoBackend")
                             }
                         },
                         confirmButton = {
@@ -624,7 +675,7 @@ private fun CustomWireGuardDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Paste your WireGuard [Interface] & [Peer] config, or switch back to Free Built-in Encrypted WARP.",
+                    text = "Paste your WireGuard [Interface] & [Peer] config, or switch back to Built-in Auto/Country servers.",
                     fontSize = 12.sp,
                     color = Color(0xFF94A3B8)
                 )
@@ -649,7 +700,7 @@ private fun CustomWireGuardDialog(
         },
         dismissButton = {
             OutlinedButton(onClick = onUseBuiltIn) {
-                Text("Use Built-in Free")
+                Text("Use Built-in")
             }
         }
     )

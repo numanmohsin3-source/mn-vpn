@@ -94,10 +94,9 @@ jobs:
           files: |
             MN-Secure-VPN.apk
             MN-Secure-VPN-debug.apk
-          title: "MN Secure VPN v1.0.0 🛡️⚡"
+          title: "MN Secure VPN ${{ github.ref_name }} 🛡️⚡"
           body: |
-            ## 🛡️ MN Secure VPN (v1.0.0)
-            - 🔐 **Real Encrypted WireGuard Tunnel:** Official WireGuard `GoBackend` (`Curve25519` + `ChaCha20-Poly1305`) changes your real Public IP securely.
-            - 🚀 **Zero Ads, Zero Tracking:** 100% ad-free forever with built-in Free Encrypted Cloudflare WARP gateways + Custom `.conf` import.
-            - 🌐 **Live Before/After Public IP Check:** See your real IP, country & ISP change immediately upon connecting!
-            - 🛡️ **Encrypted DNS Shield:** Supports `1.1.1.1` Fast, `1.1.1.2` Malware Block, and `1.1.1.3` Family Safe DNS.
+            ## 🛡️ MN Secure VPN (${{ github.ref_name }})
+            - 🌍 **Auto + Real Multi-Country Switching:** Built-in OpenVPN 3 C++ (`libovpn3.so`) live directory (`United States`, `Japan`, `South Korea`, `India`, `Thailand`, `Vietnam`, `Romania`, etc.) with automatic node failover + WireGuard Turbo (`Cloudflare WARP`) fallback!
+            - 🔋 **0% Idle Battery Drain:** Removed continuous GPU pulse animations, removed 25s WireGuard keepalive radio wakeups, and pauses stats polling in background!
+            - 🛡️ **Encrypted DNS Shield & Zero Ads:** Supports `1.1.1.1` Fast, `1.1.1.2` Malware Block, `1.1.1.3` Family Safe, and `9.9.9.9` Quad9!

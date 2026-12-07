@@ -1,5 +1,9 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -dontwarn androidx.**
 -dontwarn com.wireguard.**
+-dontwarn com.tim.**
+-dontwarn net.openvpn.**
 -keep class com.wireguard.** { *; }
+-keep class com.tim.** { *; }
+-keep class net.openvpn.** { *; }
 -keep class com.mn.vpn.MainActivity { *; }

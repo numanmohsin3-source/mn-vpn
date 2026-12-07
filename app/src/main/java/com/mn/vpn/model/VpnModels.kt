@@ -8,6 +8,13 @@ enum class VpnStatus {
     ERROR
 }
 
+enum class VpnEngineMode {
+    AUTO_SMART,
+    OPENVPN_COUNTRY,
+    WIREGUARD_WARP,
+    WIREGUARD_CUSTOM
+}
+
 enum class DnsShieldMode(val label: String, val dnsIp: String, val subtitle: String) {
     FAST_SECURE("Cloudflare 1.1.1.1", "1.1.1.1, 1.0.0.1", "Ultra-fast encrypted DNS"),
     MALWARE_BLOCK("Anti-Malware Shield", "1.1.1.2, 1.0.0.2", "Blocks phishing & malware domains"),
@@ -15,14 +22,28 @@ enum class DnsShieldMode(val label: String, val dnsIp: String, val subtitle: Str
     QUAD9_SEC("Quad9 Security", "9.9.9.9, 149.112.112.112", "Threat-intelligence blocked DNS")
 }
 
+data class OpenVpnRelay(
+    val hostName: String,
+    val ip: String,
+    val score: Long,
+    val pingMs: Int,
+    val speedBps: Long,
+    val countryLong: String,
+    val countryShort: String,
+    val ovpnBase64: String
+)
+
 data class VpnGateway(
     val id: String,
     val name: String,
     val region: String,
     val flagEmoji: String,
-    val endpointHostPort: String,
-    val protocolLabel: String = "WireGuard ChaCha20",
-    val isCustom: Boolean = false
+    val countryCode: String,
+    val engineMode: VpnEngineMode,
+    val endpointHostPort: String = "",
+    val protocolLabel: String = "OpenVPN / WireGuard",
+    val speedLabel: String = "",
+    val relayCount: Int = 0
 )
 
 data class PublicIpInfo(
@@ -34,12 +55,33 @@ data class PublicIpInfo(
 )
 
 object VpnGateways {
-    val builtIn = listOf(
-        VpnGateway("warp_auto", "Auto Fastest Edge", "Global Anycast (Nearest)", "⚡", "162.159.192.1:2408"),
-        VpnGateway("warp_sg", "Singapore / Asia Edge", "Low-Latency Asia Node", "🇸🇬", "162.159.193.1:2408"),
-        VpnGateway("warp_eu", "Europe Edge (Frankfurt)", "Encrypted EU Anycast", "🇩🇪", "162.159.195.1:2408"),
-        VpnGateway("warp_us", "USA Edge (Port 4500)", "North America Anycast", "🇺🇸", "162.159.192.1:4500"),
-        VpnGateway("warp_uk", "UK / Stealth Port 500", "Firewall-Bypass UDP 500", "🇬🇧", "162.159.193.1:500"),
-        VpnGateway("warp_alt", "Cloudflare Core Edge", "High-Speed Direct Route", "🌐", "188.114.96.1:2408")
+    val staticDefaults = listOf(
+        VpnGateway(
+            id = "auto_fastest",
+            name = "Auto Fastest (Smart)",
+            region = "Picks Best Low-Ping Live Server",
+            flagEmoji = "⚡",
+            countryCode = "AUTO",
+            engineMode = VpnEngineMode.AUTO_SMART,
+            protocolLabel = "Auto OpenVPN + WireGuard"
+        ),
+        VpnGateway(
+            id = "warp_turbo",
+            name = "Cloudflare WARP Turbo",
+            region = "Zero-Battery Nearest Edge",
+            flagEmoji = "🛡️",
+            countryCode = "WARP",
+            engineMode = VpnEngineMode.WIREGUARD_WARP,
+            endpointHostPort = "engage.cloudflareclient.com:2408",
+            protocolLabel = "WireGuard ChaCha20 (2408/4500/500)"
+        )
     )
+
+    fun flagForCode(code: String): String {
+        val cc = code.trim().uppercase()
+        if (cc.length != 2 || !cc[0].isLetter() || !cc[1].isLetter()) return "🌍"
+        val first = Character.codePointAt(cc, 0) - 'A'.code + 0x1F1E6
+        val second = Character.codePointAt(cc, 1) - 'A'.code + 0x1F1E6
+        return String(Character.toChars(first)) + String(Character.toChars(second))
+    }
 }
