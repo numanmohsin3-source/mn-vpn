@@ -1,0 +1,103 @@
+name: Build MN Secure VPN APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure Android SDK (API 35)
+        run: |
+          SDK_MANAGER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          echo "Using sdkmanager: $SDK_MANAGER"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Generate signing keystore if secrets not set
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -alias mnvpn \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android123 -keypass android123 \
+              -dname "CN=MN Secure VPN, O=MNApps, C=PK"
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/release.keystore" >> $GITHUB_ENV
+            echo "KEYSTORE_PASSWORD=android123" >> $GITHUB_ENV
+            echo "KEY_ALIAS=mnvpn" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=android123" >> $GITHUB_ENV
+          fi
+
+      - name: Build APKs (Debug & Release)
+        run: |
+          gradle assembleDebug assembleRelease --no-daemon --stacktrace > build.log 2>&1 || {
+            tail -n 80 build.log
+            exit 1
+          }
+
+      - name: If failed commit build log
+        if: failure()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add build.log
+          git commit -m "ci: capture build error log" || true
+          git push || true
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MN-Secure-VPN-Release-APK
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Prepare Named APK Files
+        run: |
+          cp app/build/outputs/apk/release/*.apk MN-Secure-VPN.apk
+          cp app/build/outputs/apk/debug/*.apk MN-Secure-VPN-debug.apk
+
+      - name: Create GitHub Release with Direct APK Download
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            MN-Secure-VPN.apk
+            MN-Secure-VPN-debug.apk
+          title: "MN Secure VPN v1.0.0 🛡️⚡"
+          body: |
+            ## 🛡️ MN Secure VPN (v1.0.0)
+            - 🔐 **Real Encrypted WireGuard Tunnel:** Official WireGuard `GoBackend` (`Curve25519` + `ChaCha20-Poly1305`) changes your real Public IP securely.
+            - 🚀 **Zero Ads, Zero Tracking:** 100% ad-free forever with built-in Free Encrypted Cloudflare WARP gateways + Custom `.conf` import.
+            - 🌐 **Live Before/After Public IP Check:** See your real IP, country & ISP change immediately upon connecting!
+            - 🛡️ **Encrypted DNS Shield:** Supports `1.1.1.1` Fast, `1.1.1.2` Malware Block, and `1.1.1.3` Family Safe DNS.
