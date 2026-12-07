@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.IpPrefix
 import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.VpnService
@@ -16,8 +17,6 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.ServiceCompat
 import com.mn.vpn.MainActivity
 import com.mn.vpn.R
-import com.tim.openvpn.model.CIDRIP
-import com.tim.openvpn.utils.NetworkSpace
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,14 +74,16 @@ class MnOpenVpnService : VpnService() {
     private var activeClient: MnOpenVpnClient? = null
     private var tunFd: ParcelFileDescriptor? = null
 
+    private data class RouteCidr(val ip: String, val prefix: Int, val include: Boolean)
+
     @Volatile
     private var mtu: Int = 1450
     private var domain: String? = null
-    private var localIp: CIDRIP? = null
+    private var localIp: RouteCidr? = null
     private var localIpv6: String? = null
     private val dnsList = mutableListOf<String>()
-    private val routesV4 = NetworkSpace()
-    private val routesV6 = NetworkSpace()
+    private val routesV4 = mutableListOf<RouteCidr>()
+    private val routesV6 = mutableListOf<RouteCidr>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
@@ -186,40 +187,39 @@ class MnOpenVpnService : VpnService() {
     }
 
     internal fun setLocalIpv4(address: String, prefix: Int) {
-        localIp = CIDRIP(address, prefix)
+        localIp = RouteCidr(address, prefix, true)
     }
 
     internal fun setLocalIpv6Addr(cidr: String) {
         localIpv6 = cidr
     }
 
-    internal fun addTunRouteV4(cidrip: CIDRIP, include: Boolean) {
-        routesV4.addIP(cidrip, include)
+    internal fun addTunRouteV4(address: String, prefix: Int, include: Boolean) {
+        routesV4.add(RouteCidr(address, prefix.coerceIn(0, 32), include))
     }
 
-    internal fun addTunRouteV4(dest: String, mask: String, gateway: String) {
-        val route = CIDRIP(dest, mask)
-        var include = true
-        val curLocal = localIp
-        if (curLocal != null) {
-            val gwIp = NetworkSpace.IpAddress(CIDRIP(gateway, 32), false)
-            val localNet = NetworkSpace.IpAddress(curLocal, true)
-            if (localNet.containsNet(gwIp) || gateway == "255.255.255.255") {
-                include = true
+    internal fun addTunRouteV4ByMask(dest: String, mask: String) {
+        val prefix = subnetMaskToPrefix(mask)
+        routesV4.add(RouteCidr(dest, prefix, true))
+    }
+
+    private fun subnetMaskToPrefix(mask: String): Int {
+        if (!mask.contains(".")) return mask.toIntOrNull()?.coerceIn(0, 32) ?: 32
+        return runCatching {
+            val bytes = InetAddress.getByName(mask).address
+            var bits = 0
+            for (b in bytes) {
+                bits += Integer.bitCount(b.toInt() and 0xFF)
             }
-        }
-        route.normalise()
-        routesV4.addIP(route, include)
+            bits.coerceIn(0, 32)
+        }.getOrDefault(32)
     }
 
     internal fun addTunRouteV6(cidr: String, include: Boolean) {
         val parts = cidr.split("/")
         if (parts.size != 2) return
-        runCatching {
-            val addr = InetAddress.getAllByName(parts[0]).firstOrNull() as? Inet6Address ?: return
-            val mask = parts[1].toInt()
-            routesV6.addIPv6(addr, mask, include)
-        }
+        val prefix = parts[1].toIntOrNull()?.coerceIn(0, 128) ?: return
+        routesV6.add(RouteCidr(parts[0], prefix, include))
     }
 
     internal fun getLocalNetworksVec(ipv6: Boolean): ClientAPI_StringVec {
@@ -234,13 +234,7 @@ class MnOpenVpnService : VpnService() {
                 for (la in lp.linkAddresses) {
                     if ((la.address is Inet4Address && !ipv6) || (la.address is Inet6Address && ipv6)) {
                         val ipStr = la.address.hostAddress ?: continue
-                        if (!ipv6) {
-                            val addr = NetworkSpace.IpAddress(CIDRIP(ipStr, la.prefixLength), true)
-                            vec.add(addr.toString())
-                        } else if (la.address is Inet6Address) {
-                            val addr = NetworkSpace.IpAddress(la.address as Inet6Address, la.prefixLength, true)
-                            vec.add(addr.toString())
-                        }
+                        vec.add("$ipStr/${la.prefixLength}")
                     }
                 }
             }
@@ -250,7 +244,7 @@ class MnOpenVpnService : VpnService() {
 
     internal fun establishTunFd(): Int {
         val builder = Builder()
-        localIp?.let { builder.addAddress(it.ip, it.len) }
+        localIp?.let { builder.addAddress(it.ip, it.prefix) }
         localIpv6?.let {
             val parts = it.split("/")
             if (parts.size == 2) {
@@ -267,21 +261,20 @@ class MnOpenVpnService : VpnService() {
         }
         builder.setMtu(mtu)
 
-        val positiveV4 = routesV4.getPositiveIPList()
+        val positiveV4 = routesV4.filter { it.include }
         if (positiveV4.isEmpty()) {
             builder.addRoute("0.0.0.0", 0)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            for (inc in routesV4.getNetworks(true)) {
-                runCatching { builder.addRoute(inc.prefix) }
+            for (r in positiveV4) {
+                runCatching { builder.addRoute(IpPrefix(InetAddress.getByName(r.ip), r.prefix)) }
             }
-            for (exc in routesV4.getNetworks(false)) {
-                runCatching { builder.excludeRoute(exc.prefix) }
+            for (exc in routesV4.filter { !it.include }) {
+                runCatching { builder.excludeRoute(IpPrefix(InetAddress.getByName(exc.ip), exc.prefix)) }
             }
         } else {
-            val multicast = NetworkSpace.IpAddress(CIDRIP("224.0.0.0", 3), true)
             for (r in positiveV4) {
-                if (!multicast.containsNet(r)) {
-                    runCatching { builder.addRoute(r.getIPv4Address(), r.networkMask) }
+                if (!r.ip.startsWith("224.") && !r.ip.startsWith("239.")) {
+                    runCatching { builder.addRoute(r.ip, r.prefix) }
                 }
             }
         }
@@ -477,7 +470,7 @@ class MnOpenVpnClient(
         if (ipv6) {
             service.addTunRouteV6("$address/$prefixLength", true)
         } else {
-            service.addTunRouteV4(CIDRIP(address, prefixLength), true)
+            service.addTunRouteV4(address, prefixLength, true)
         }
         return true
     }
@@ -492,7 +485,7 @@ class MnOpenVpnClient(
         if (ipv6) {
             service.addTunRouteV6("$address/$prefixLength", false)
         } else {
-            service.addTunRouteV4(CIDRIP(address, prefixLength), false)
+            service.addTunRouteV4(address, prefixLength, false)
         }
         return true
     }
@@ -500,7 +493,7 @@ class MnOpenVpnClient(
     override fun tun_builder_reroute_gw(ipv4: Boolean, ipv6: Boolean, flags: Long): Boolean {
         val emulateExclude = 1L shl 16
         if ((flags and emulateExclude) != 0L) return true
-        if (ipv4) service.addTunRouteV4("0.0.0.0", "0.0.0.0", "127.0.0.1")
+        if (ipv4) service.addTunRouteV4ByMask("0.0.0.0", "0.0.0.0")
         if (ipv6) service.addTunRouteV6("::/0", true)
         return true
     }
