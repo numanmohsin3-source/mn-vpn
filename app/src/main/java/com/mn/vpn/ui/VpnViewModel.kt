@@ -2,21 +2,23 @@ package com.mn.vpn.ui
 
 import android.app.Application
 import android.content.Intent
-import android.net.TrafficStats
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.mn.vpn.model.DnsShieldMode
 import com.mn.vpn.model.OpenVpnRelay
 import com.mn.vpn.model.PublicIpInfo
+import com.mn.vpn.model.ServerHealth
 import com.mn.vpn.model.VpnEngineMode
 import com.mn.vpn.model.VpnGateway
 import com.mn.vpn.model.VpnGateways
 import com.mn.vpn.model.VpnStatus
 import com.mn.vpn.network.WarpProvisioner
 import com.mn.vpn.vpn.OpenVpnManager
+import com.mn.vpn.vpn.OvpnState
 import com.mn.vpn.vpn.WireGuardManager
-import com.tim.basevpn.state.ConnectionState
 import com.wireguard.android.backend.Tunnel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -40,21 +42,19 @@ data class VpnUiState(
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
     val elapsedSeconds: Long = 0L,
-    val isLoadingServers: Boolean = false,
+    val isScanning: Boolean = false,
+    val autoScanEnabled: Boolean = true,
+    val scanSummaryText: String = "Scanning available servers...",
+    val perfectServerCount: Int = 0,
     val errorMessage: String? = null,
-    val statusNote: String = "Ready • Zero-Battery Idle • Multi-Country"
+    val statusNote: String = "Ready • Auto-Scan finds Perfect servers"
 )
 
 class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     private val provisioner = WarpProvisioner(application)
     private val wgManager = WireGuardManager(application)
-
-    private var openVpnState: ConnectionState = ConnectionState.DISCONNECTED
-    private val openVpnManager = OpenVpnManager(application) { state ->
-        openVpnState = state
-        handleOpenVpnStateCallback(state)
-    }
+    private val openVpnManager = OpenVpnManager(application)
 
     private val _uiState = MutableStateFlow(
         VpnUiState(
@@ -65,18 +65,49 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
 
     private var cachedRelays: List<OpenVpnRelay> = emptyList()
+    private var lastWarpMs: Int = -1
     private var connectJob: Job? = null
     private var statsJob: Job? = null
+    private var autoScanJob: Job? = null
     private var isUiInForeground: Boolean = true
     private var activeBackendIsOpenVpn: Boolean = false
-    private var baselineTotalRx: Long = 0L
-    private var baselineTotalTx: Long = 0L
     private var connectedAtMs: Long = 0L
 
     init {
-        openVpnManager.bind()
+        observeOpenVpnBus()
         refreshPublicIp(isInitial = true)
-        refreshServerDirectory(forceRefresh = false)
+        scanAllServers(forceDirectoryRefresh = true)
+    }
+
+    private fun observeOpenVpnBus() {
+        viewModelScope.launch {
+            openVpnManager.busState.collect { snap ->
+                if (!activeBackendIsOpenVpn) return@collect
+                when (snap.state) {
+                    OvpnState.CONNECTING -> {
+                        if (_uiState.value.status == VpnStatus.CONNECTING && snap.phaseText.isNotBlank()) {
+                            _uiState.update { it.copy(statusNote = snap.phaseText) }
+                        }
+                    }
+                    OvpnState.CONNECTED -> {
+                        if (_uiState.value.status == VpnStatus.CONNECTING) {
+                            val label = _uiState.value.activeNodeLabel.ifBlank { _uiState.value.selectedGateway.name }
+                            onTunnelConnected(label = label, isOpenVpn = true)
+                        }
+                    }
+                    OvpnState.DISCONNECTED -> {
+                        if (_uiState.value.status == VpnStatus.CONNECTED) {
+                            markDisconnected("VPN Disconnected")
+                        }
+                    }
+                    OvpnState.ERROR -> {
+                        if (_uiState.value.status == VpnStatus.CONNECTED) {
+                            markDisconnected(snap.lastError.ifBlank { "Tunnel closed" })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun prepareVpnPermission(): Intent? {
@@ -85,28 +116,94 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setUiForeground(foreground: Boolean) {
         isUiInForeground = foreground
-        if (foreground && _uiState.value.status == VpnStatus.CONNECTED) {
-            startStatsLoop()
+        if (foreground) {
+            if (_uiState.value.status == VpnStatus.CONNECTED) {
+                startStatsLoop()
+            } else if (_uiState.value.autoScanEnabled) {
+                startAutoScanLoop()
+            }
         } else {
-            // Stop UI polling completely when screen is off or backgrounded -> 0% battery wakeups
+            // Stop ALL timers & background scans when minimized/screen off -> 0% battery wakeups
             statsJob?.cancel()
             statsJob = null
+            autoScanJob?.cancel()
+            autoScanJob = null
         }
     }
 
-    fun refreshServerDirectory(forceRefresh: Boolean = true) {
+    fun toggleAutoScan(enabled: Boolean) {
+        _uiState.update { it.copy(autoScanEnabled = enabled) }
+        if (enabled && isUiInForeground && _uiState.value.status == VpnStatus.DISCONNECTED) {
+            scanAllServers(forceDirectoryRefresh = false)
+            startAutoScanLoop()
+        } else {
+            autoScanJob?.cancel()
+            autoScanJob = null
+        }
+    }
+
+    private fun startAutoScanLoop() {
+        autoScanJob?.cancel()
+        if (!isUiInForeground || !_uiState.value.autoScanEnabled) return
+        autoScanJob = viewModelScope.launch {
+            while (isUiInForeground && _uiState.value.autoScanEnabled) {
+                delay(22000L)
+                if (_uiState.value.status == VpnStatus.DISCONNECTED && !_uiState.value.isScanning) {
+                    scanAllServers(forceDirectoryRefresh = false)
+                }
+            }
+        }
+    }
+
+    fun scanAllServers(forceDirectoryRefresh: Boolean = true) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingServers = true) }
-            val relays = provisioner.fetchLiveCountryRelays(forceRefresh = forceRefresh)
-            cachedRelays = relays
-            val cards = provisioner.buildCountryGateways(relays)
+            _uiState.update {
+                it.copy(
+                    isScanning = true,
+                    scanSummaryText = "Scanning live servers & ping..."
+                )
+            }
+            val rawRelays = provisioner.fetchLiveCountryRelays(forceRefresh = forceDirectoryRefresh)
+            // Show countries immediately while scanning
+            if (rawRelays.isNotEmpty() && cachedRelays.isEmpty()) {
+                val quickCards = provisioner.buildCountryGateways(rawRelays, lastWarpMs)
+                _uiState.update { it.copy(gateways = quickCards) }
+            }
+
+            val summary = provisioner.scanAllServers(rawRelays)
+            cachedRelays = summary.relays
+            lastWarpMs = summary.warpReachableMs
+
+            val cards = provisioner.buildCountryGateways(summary.relays, summary.warpReachableMs)
+            val perfectNodes = summary.relays.count { it.health == ServerHealth.PERFECT }
+            val readyNodes = summary.relays.count { it.health == ServerHealth.PERFECT || it.health == ServerHealth.GOOD }
+            val bestNode = summary.relays
+                .filter { it.health == ServerHealth.PERFECT || it.health == ServerHealth.GOOD }
+                .minByOrNull { if (it.measuredPingMs > 0) it.measuredPingMs else 9999 }
+
+            val banner = when {
+                perfectNodes > 0 && bestNode != null ->
+                    "$perfectNodes PERFECT servers online • Best: ${bestNode.countryLong} (${bestNode.measuredPingMs}ms)"
+                readyNodes > 0 && bestNode != null ->
+                    "$readyNodes servers reachable • Best: ${bestNode.countryLong} (${bestNode.measuredPingMs}ms)"
+                summary.warpHealthy ->
+                    "WARP Edge reachable (${summary.warpReachableMs}ms) • Tap Connect"
+                else ->
+                    "Could not reach servers right now. Check mobile data/Wi-Fi & tap Scan."
+            }
+
             _uiState.update { cur ->
                 val updatedSelected = cards.firstOrNull { it.id == cur.selectedGateway.id } ?: cards.first()
                 cur.copy(
                     gateways = cards,
                     selectedGateway = updatedSelected,
-                    isLoadingServers = false
+                    isScanning = false,
+                    perfectServerCount = perfectNodes,
+                    scanSummaryText = banner
                 )
+            }
+            if (isUiInForeground && _uiState.value.autoScanEnabled && _uiState.value.status == VpnStatus.DISCONNECTED) {
+                startAutoScanLoop()
             }
         }
     }
@@ -150,10 +247,18 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(useCustomConfig = enabled) }
     }
 
+    fun connectBestPerfectAuto() {
+        val autoGw = _uiState.value.gateways.firstOrNull { it.engineMode == VpnEngineMode.AUTO_SMART }
+            ?: VpnGateways.staticDefaults.first()
+        _uiState.update { it.copy(selectedGateway = autoGw, useCustomConfig = false) }
+        connect()
+    }
+
     fun connect() {
         val curStatus = _uiState.value.status
         if (curStatus == VpnStatus.CONNECTING || curStatus == VpnStatus.PROVISIONING) return
 
+        autoScanJob?.cancel()
         connectJob?.cancel()
         connectJob = viewModelScope.launch {
             _uiState.update {
@@ -161,13 +266,12 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     status = VpnStatus.PROVISIONING,
                     errorMessage = null,
                     activeNodeLabel = "",
-                    statusNote = "Preparing fastest encrypted server..."
+                    statusNote = "Preparing fastest verified route..."
                 )
             }
 
             try {
                 val cur = _uiState.value
-                // Ensure both previous tunnels are stopped cleanly
                 wgManager.disconnect()
                 openVpnManager.stop()
 
@@ -176,11 +280,20 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
+                // Ensure relays are scanned once if user clicked Connect before first scan finished
+                if (cachedRelays.isEmpty()) {
+                    val fetched = provisioner.fetchLiveCountryRelays(forceRefresh = false)
+                    val summary = provisioner.scanAllServers(fetched)
+                    cachedRelays = summary.relays
+                    lastWarpMs = summary.warpReachableMs
+                    val cards = provisioner.buildCountryGateways(summary.relays, summary.warpReachableMs)
+                    _uiState.update { it.copy(gateways = cards) }
+                }
+
                 when (cur.selectedGateway.engineMode) {
                     VpnEngineMode.WIREGUARD_WARP -> {
                         val warpOk = tryConnectWarpMultiPort(cur.selectedDns)
                         if (!warpOk) {
-                            // Auto fallback to best OpenVPN server if ISP blocks WARP UDP
                             connectBestOpenVpnWithFailover(cur.selectedGateway, cur.selectedDns)
                         }
                     }
@@ -190,16 +303,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     VpnEngineMode.AUTO_SMART, VpnEngineMode.WIREGUARD_CUSTOM -> {
-                        // Try best low-ping OpenVPN country server first (changes real IP globally),
-                        // and fall back to Cloudflare WARP WireGuard if OpenVPN directory is unreachable.
-                        val relays = if (cachedRelays.isNotEmpty()) cachedRelays else {
-                            provisioner.fetchLiveCountryRelays(forceRefresh = true).also { cachedRelays = it }
-                        }
-                        if (relays.isNotEmpty()) {
+                        val ovpnOk = runCatching {
                             connectBestOpenVpnWithFailover(cur.selectedGateway, cur.selectedDns)
-                        } else {
+                            true
+                        }.getOrDefault(false)
+
+                        if (!ovpnOk) {
                             val warpOk = tryConnectWarpMultiPort(cur.selectedDns)
-                            if (!warpOk) error("No reachable VPN server. Check internet and retry.")
+                            if (!warpOk) {
+                                error("No reachable VPN server responded. Tap 'Scan Now' or switch Wi-Fi/Data.")
+                            }
                         }
                     }
                 }
@@ -211,7 +324,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         status = VpnStatus.ERROR,
-                        errorMessage = e.message ?: "Connection failed. Check internet and retry.",
+                        errorMessage = e.message ?: "Connection failed. Check internet and tap Scan.",
                         statusNote = "Connection failed"
                     )
                 }
@@ -223,7 +336,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 status = VpnStatus.PROVISIONING,
-                statusNote = "Registering WireGuard Curve25519 keys..."
+                statusNote = "Registering Cloudflare WARP keys..."
             )
         }
         val creds = runCatching { provisioner.getOrCreateWarpCreds() }.getOrElse {
@@ -244,7 +357,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     status = VpnStatus.CONNECTING,
-                    statusNote = "Testing WireGuard route ${idx + 1}/${configCandidates.size}..."
+                    statusNote = "Testing WireGuard port ${idx + 1}/${configCandidates.size}..."
                 )
             }
             wgManager.disconnect()
@@ -257,7 +370,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // Wait briefly and verify ACTUAL handshake RX bytes > 0 (not fake silent UP!)
             var handshakeOk = false
             repeat(8) {
                 delay(500L)
@@ -274,85 +386,76 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         wgManager.disconnect()
-        error("ISP blocked UDP ports. Switching automatically...")
+        error("UDP WireGuard blocked on current network.")
     }
 
     private suspend fun connectBestOpenVpnWithFailover(gateway: VpnGateway, dns: DnsShieldMode) {
         activeBackendIsOpenVpn = true
-        val relays = if (cachedRelays.isNotEmpty()) cachedRelays else {
-            provisioner.fetchLiveCountryRelays(forceRefresh = true).also { cachedRelays = it }
-        }
-        val candidates = provisioner.getOrderedRelaysForGateway(gateway, relays).take(4)
-        if (candidates.isEmpty()) {
-            error("No servers online for ${gateway.name} right now. Tap Refresh.")
+        val ordered = provisioner.getOrderedRelaysForGateway(gateway, cachedRelays)
+            .filter { it.health != ServerHealth.OFFLINE }
+            .ifEmpty { provisioner.getOrderedRelaysForGateway(gateway, cachedRelays) }
+            .take(5)
+
+        if (ordered.isEmpty()) {
+            error("No servers available for ${gateway.name}. Tap 'Scan Now'.")
         }
 
-        for ((idx, relay) in candidates.withIndex()) {
+        for ((idx, relay) in ordered.withIndex()) {
             val ovpnText = provisioner.decodeAndPatchOvpn(relay, dns) ?: continue
-            val nodeTitle = "${relay.countryLong} (${relay.ip})"
+            val pingTag = if (relay.measuredPingMs > 0) "${relay.measuredPingMs}ms" else "live"
+            val nodeTitle = "${relay.countryLong} • ${relay.ip} ($pingTag)"
             _uiState.update {
                 it.copy(
                     status = VpnStatus.CONNECTING,
                     activeNodeLabel = nodeTitle,
-                    statusNote = "Connecting $nodeTitle [${idx + 1}/${candidates.size}]..."
+                    statusNote = "Connecting $nodeTitle [${idx + 1}/${ordered.size}]..."
                 )
             }
 
-            openVpnState = ConnectionState.CONNECTING
             openVpnManager.stop()
             delay(350L)
             openVpnManager.start(relay.countryLong, ovpnText)
 
-            // Wait up to 11 seconds per server for real CONNECTED handshake before auto-failover
+            // Wait up to 11s checking both in-process MnOpenVpnBus state AND OS TRANSPORT_VPN
             var connected = false
-            repeat(22) {
+            repeat(22) { step ->
                 delay(500L)
-                if (openVpnState == ConnectionState.CONNECTED) {
+                val busSnap = openVpnManager.busState.value
+                if (busSnap.state == OvpnState.CONNECTED || (step >= 2 && isSystemVpnTransportActive())) {
                     connected = true
                     return@repeat
                 }
-                if (openVpnState == ConnectionState.DISCONNECTED && it > 2) {
+                if (busSnap.state == OvpnState.ERROR) {
+                    return@repeat
+                }
+                if (busSnap.state == OvpnState.DISCONNECTED && step >= 4) {
                     return@repeat
                 }
             }
 
             if (connected) {
-                onTunnelConnected(label = nodeTitle, isOpenVpn = true)
+                if (_uiState.value.status != VpnStatus.CONNECTED) {
+                    onTunnelConnected(label = nodeTitle, isOpenVpn = true)
+                }
                 return
             }
         }
 
         openVpnManager.stop()
-        error("Servers in ${gateway.name} are busy. Try Refresh or Auto Fastest.")
+        error("Servers did not respond. Tap 'Scan Now' or try 'Auto Best'.")
     }
 
-    private fun handleOpenVpnStateCallback(state: ConnectionState) {
-        if (!activeBackendIsOpenVpn) return
-        when (state) {
-            ConnectionState.CONNECTED -> {
-                if (_uiState.value.status == VpnStatus.CONNECTING) {
-                    val label = _uiState.value.activeNodeLabel.ifBlank { _uiState.value.selectedGateway.name }
-                    onTunnelConnected(label = label, isOpenVpn = true)
-                }
+    private fun isSystemVpnTransportActive(): Boolean {
+        return runCatching {
+            val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+            cm.allNetworks.any { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             }
-            ConnectionState.DISCONNECTED -> {
-                if (_uiState.value.status == VpnStatus.CONNECTED) {
-                    markDisconnected("VPN Disconnected")
-                }
-            }
-            ConnectionState.PERMISSION_NOT_GRANTED -> {
-                _uiState.update {
-                    it.copy(status = VpnStatus.ERROR, errorMessage = "VPN permission required.")
-                }
-            }
-            else -> Unit
-        }
+        }.getOrDefault(false)
     }
 
     private fun onTunnelConnected(label: String, isOpenVpn: Boolean) {
         connectedAtMs = System.currentTimeMillis()
-        baselineTotalRx = TrafficStats.getTotalRxBytes().coerceAtLeast(0L)
-        baselineTotalTx = TrafficStats.getTotalTxBytes().coerceAtLeast(0L)
         _uiState.update {
             it.copy(
                 status = VpnStatus.CONNECTED,
@@ -361,9 +464,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                 rxBytes = 0L,
                 txBytes = 0L,
                 statusNote = if (isOpenVpn) {
-                    "Connected • $label • Zero-Battery Idle"
+                    "PROTECTED • $label • 0% Idle Battery"
                 } else {
-                    "WireGuard Connected • $label • 0% Idle Wakeup"
+                    "WireGuard Connected • $label"
                 }
             )
         }
@@ -385,6 +488,9 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             markDisconnected("Disconnected • 0% Battery Usage")
             delay(700L)
             refreshPublicIp(isInitial = false)
+            if (isUiInForeground && _uiState.value.autoScanEnabled) {
+                startAutoScanLoop()
+            }
         }
     }
 
@@ -445,9 +551,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                     val s = wgManager.getStatistics()
                     (s?.totalRx() ?: 0L) to (s?.totalTx() ?: 0L)
                 } else {
-                    val curRx = TrafficStats.getTotalRxBytes().coerceAtLeast(baselineTotalRx) - baselineTotalRx
-                    val curTx = TrafficStats.getTotalTxBytes().coerceAtLeast(baselineTotalTx) - baselineTotalTx
-                    curRx to curTx
+                    openVpnManager.readBytes()
                 }
                 val secs = ((System.currentTimeMillis() - connectedAtMs) / 1000L).coerceAtLeast(0L)
                 _uiState.update { cur ->
@@ -457,7 +561,6 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
                         elapsedSeconds = secs
                     )
                 }
-                // 2-second lightweight foreground-only tick (stops completely in background)
                 delay(2000L)
             }
         }
@@ -466,7 +569,7 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         connectJob?.cancel()
         statsJob?.cancel()
-        openVpnManager.release()
+        autoScanJob?.cancel()
         super.onCleared()
     }
 }

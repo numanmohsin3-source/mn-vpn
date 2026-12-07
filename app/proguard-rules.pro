@@ -6,4 +6,5 @@
 -keep class com.wireguard.** { *; }
 -keep class com.tim.** { *; }
 -keep class net.openvpn.** { *; }
+-keep class com.mn.vpn.vpn.** { *; }
 -keep class com.mn.vpn.MainActivity { *; }

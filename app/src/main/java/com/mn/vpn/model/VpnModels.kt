@@ -15,6 +15,13 @@ enum class VpnEngineMode {
     WIREGUARD_CUSTOM
 }
 
+enum class ServerHealth(val label: String, val priority: Int) {
+    PERFECT("PERFECT", 0),
+    GOOD("READY", 1),
+    SCANNING("SCANNING", 2),
+    OFFLINE("OFFLINE", 3)
+}
+
 enum class DnsShieldMode(val label: String, val dnsIp: String, val subtitle: String) {
     FAST_SECURE("Cloudflare 1.1.1.1", "1.1.1.1, 1.0.0.1", "Ultra-fast encrypted DNS"),
     MALWARE_BLOCK("Anti-Malware Shield", "1.1.1.2, 1.0.0.2", "Blocks phishing & malware domains"),
@@ -25,12 +32,16 @@ enum class DnsShieldMode(val label: String, val dnsIp: String, val subtitle: Str
 data class OpenVpnRelay(
     val hostName: String,
     val ip: String,
+    val port: Int,
+    val isTcp: Boolean,
     val score: Long,
-    val pingMs: Int,
+    val reportedPingMs: Int,
     val speedBps: Long,
     val countryLong: String,
     val countryShort: String,
-    val ovpnBase64: String
+    val ovpnBase64: String,
+    val measuredPingMs: Int = -1,
+    val health: ServerHealth = ServerHealth.SCANNING
 )
 
 data class VpnGateway(
@@ -41,9 +52,12 @@ data class VpnGateway(
     val countryCode: String,
     val engineMode: VpnEngineMode,
     val endpointHostPort: String = "",
-    val protocolLabel: String = "OpenVPN / WireGuard",
+    val protocolLabel: String = "OpenVPN 3 Encrypted",
     val speedLabel: String = "",
-    val relayCount: Int = 0
+    val relayCount: Int = 0,
+    val perfectCount: Int = 0,
+    val measuredPingMs: Int = -1,
+    val health: ServerHealth = ServerHealth.SCANNING
 )
 
 data class PublicIpInfo(
@@ -58,12 +72,13 @@ object VpnGateways {
     val staticDefaults = listOf(
         VpnGateway(
             id = "auto_fastest",
-            name = "Auto Fastest (Smart)",
-            region = "Picks Best Low-Ping Live Server",
+            name = "Auto Best Perfect Server",
+            region = "Picks #1 Verified Reachable Node",
             flagEmoji = "⚡",
             countryCode = "AUTO",
             engineMode = VpnEngineMode.AUTO_SMART,
-            protocolLabel = "Auto OpenVPN + WireGuard"
+            protocolLabel = "Auto Scanner + Failover",
+            health = ServerHealth.SCANNING
         ),
         VpnGateway(
             id = "warp_turbo",
@@ -73,7 +88,8 @@ object VpnGateways {
             countryCode = "WARP",
             engineMode = VpnEngineMode.WIREGUARD_WARP,
             endpointHostPort = "engage.cloudflareclient.com:2408",
-            protocolLabel = "WireGuard ChaCha20 (2408/4500/500)"
+            protocolLabel = "WireGuard ChaCha20",
+            health = ServerHealth.SCANNING
         )
     )
 

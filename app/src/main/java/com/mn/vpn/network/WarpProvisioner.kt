@@ -5,17 +5,25 @@ import android.util.Base64
 import com.mn.vpn.model.DnsShieldMode
 import com.mn.vpn.model.OpenVpnRelay
 import com.mn.vpn.model.PublicIpInfo
+import com.mn.vpn.model.ServerHealth
 import com.mn.vpn.model.VpnEngineMode
 import com.mn.vpn.model.VpnGateway
 import com.mn.vpn.model.VpnGateways
 import com.wireguard.crypto.KeyPair
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
 import kotlin.math.roundToInt
@@ -27,24 +35,35 @@ data class ProvisionedWarpCreds(
     val defaultEndpoint: String
 )
 
-class WarpProvisioner(context: Context) {
+data class ScanSummary(
+    val relays: List<OpenVpnRelay>,
+    val warpReachableMs: Int,
+    val warpHealthy: Boolean
+)
 
-    private val prefs = context.getSharedPreferences("mn_vpn_secure_prefs", Context.MODE_PRIVATE)
+class WarpProvisioner(private val context: Context) {
+
+    private val appCtx = context.applicationContext
+    private val prefs = appCtx.getSharedPreferences("mn_vpn_secure_prefs", Context.MODE_PRIVATE)
 
     @Volatile
     private var cachedRelays: List<OpenVpnRelay> = emptyList()
 
+    /**
+     * Loads instant built-in multi-country seed CSV + live VPNGate directory (with DoH fallback).
+     */
     suspend fun fetchLiveCountryRelays(forceRefresh: Boolean = false): List<OpenVpnRelay> =
         withContext(Dispatchers.IO) {
+            val seedRelays = loadSeedRelaysFromAssets()
+
             if (!forceRefresh && cachedRelays.isNotEmpty()) {
                 return@withContext cachedRelays
             }
 
-            // Use disk cache if < 20 min old unless user forced refresh
             val cachedAt = prefs.getLong("vpngate_csv_ts", 0L)
             val cachedCsv = prefs.getString("vpngate_csv", null)
-            if (!forceRefresh && !cachedCsv.isNullOrBlank() && System.currentTimeMillis() - cachedAt < 20 * 60 * 1000L) {
-                val parsed = parseVpnGateCsv(cachedCsv)
+            if (!forceRefresh && !cachedCsv.isNullOrBlank() && System.currentTimeMillis() - cachedAt < 15 * 60 * 1000L) {
+                val parsed = mergeRelays(parseVpnGateCsv(cachedCsv), seedRelays)
                 if (parsed.isNotEmpty()) {
                     cachedRelays = parsed
                     return@withContext parsed
@@ -52,64 +71,216 @@ class WarpProvisioner(context: Context) {
             }
 
             val fetched = runCatching {
-                httpGet("https://www.vpngate.net/api/iphone/", timeoutMs = 14000)
+                httpGet("https://www.vpngate.net/api/iphone/", timeoutMs = 12000)
             }.getOrNull()
 
             if (!fetched.isNullOrBlank()) {
-                val parsed = parseVpnGateCsv(fetched)
-                if (parsed.isNotEmpty()) {
-                    cachedRelays = parsed
+                val live = parseVpnGateCsv(fetched)
+                if (live.isNotEmpty()) {
                     prefs.edit()
                         .putString("vpngate_csv", fetched)
                         .putLong("vpngate_csv_ts", System.currentTimeMillis())
                         .apply()
-                    return@withContext parsed
+                    val merged = mergeRelays(live, seedRelays)
+                    cachedRelays = merged
+                    return@withContext merged
                 }
             }
 
-            // Fallback to stale disk cache if offline
-            if (!cachedCsv.isNullOrBlank()) {
-                val parsed = parseVpnGateCsv(cachedCsv)
-                if (parsed.isNotEmpty()) {
-                    cachedRelays = parsed
-                    return@withContext parsed
-                }
-            }
-            emptyList()
+            val stale = if (!cachedCsv.isNullOrBlank()) parseVpnGateCsv(cachedCsv) else emptyList()
+            val combined = mergeRelays(stale, seedRelays)
+            cachedRelays = combined
+            combined
         }
 
-    fun buildCountryGateways(relays: List<OpenVpnRelay>): List<VpnGateway> {
-        if (relays.isEmpty()) return VpnGateways.staticDefaults
+    private fun loadSeedRelaysFromAssets(): List<OpenVpnRelay> {
+        return runCatching {
+            appCtx.assets.open("vpngate_seed.csv").bufferedReader(Charsets.UTF_8).use { reader ->
+                parseVpnGateCsv(reader.readText())
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun mergeRelays(primary: List<OpenVpnRelay>, fallback: List<OpenVpnRelay>): List<OpenVpnRelay> {
+        val seen = HashSet<String>(primary.size + fallback.size)
+        val out = ArrayList<OpenVpnRelay>(primary.size + fallback.size)
+        for (r in primary) {
+            val key = "${r.ip}:${r.port}"
+            if (seen.add(key)) out.add(r)
+        }
+        for (r in fallback) {
+            val key = "${r.ip}:${r.port}"
+            if (seen.add(key)) out.add(r)
+        }
+        return out
+    }
+
+    /**
+     * Scans ALL OpenVPN servers + Cloudflare WARP in parallel using real socket reachability probes
+     * and returns latency-measured servers sorted with PERFECT reachable servers first.
+     */
+    suspend fun scanAllServers(relays: List<OpenVpnRelay>): ScanSummary = withContext(Dispatchers.IO) {
+        val gate = Semaphore(24)
+
+        val scanWarpDeferred = async {
+            probeWarpReachability()
+        }
+
+        // Probe up to 65 top relays concurrently so full scan finishes inside ~2.2 seconds
+        val toProbe = relays.sortedWith(
+            compareByDescending<OpenVpnRelay> { it.isTcp }
+                .thenByDescending { it.score }
+        ).take(65)
+
+        val scannedRelays = coroutineScope {
+            toProbe.map { relay ->
+                async {
+                    gate.withPermit {
+                        probeRelayTcp(relay)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val warpMs = scanWarpDeferred.await()
+        cachedRelays = scannedRelays
+        ScanSummary(
+            relays = scannedRelays,
+            warpReachableMs = warpMs,
+            warpHealthy = warpMs in 1..1500
+        )
+    }
+
+    private fun probeRelayTcp(relay: OpenVpnRelay): OpenVpnRelay {
+        val targetPort = if (relay.isTcp) relay.port else 443
+        val t0 = System.nanoTime()
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(relay.ip, targetPort), 1600)
+            }
+            val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+            val health = when {
+                relay.isTcp && elapsedMs <= 320 -> ServerHealth.PERFECT
+                relay.isTcp -> ServerHealth.GOOD
+                else -> ServerHealth.GOOD
+            }
+            relay.copy(measuredPingMs = elapsedMs, health = health)
+        } catch (_: Exception) {
+            // If UDP relay rejects TCP 443 probe, it can still work via UDP but rank below TCP-verified PERFECT nodes
+            if (!relay.isTcp) {
+                relay.copy(measuredPingMs = relay.reportedPingMs.coerceIn(40, 450), health = ServerHealth.GOOD)
+            } else {
+                relay.copy(measuredPingMs = -1, health = ServerHealth.OFFLINE)
+            }
+        }
+    }
+
+    private fun probeWarpReachability(): Int {
+        val t0 = System.nanoTime()
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("162.159.192.1", 443), 1500)
+            }
+            ((System.nanoTime() - t0) / 1_000_000L).toInt().coerceAtLeast(1)
+        } catch (_: Exception) {
+            try {
+                val t1 = System.nanoTime()
+                Socket().use { sock ->
+                    sock.connect(InetSocketAddress("1.1.1.1", 443), 1500)
+                }
+                ((System.nanoTime() - t1) / 1_000_000L).toInt().coerceAtLeast(1)
+            } catch (_: Exception) {
+                -1
+            }
+        }
+    }
+
+    fun buildCountryGateways(relays: List<OpenVpnRelay>, warpMs: Int = -1): List<VpnGateway> {
+        val bestOverall = relays
+            .filter { it.health == ServerHealth.PERFECT || it.health == ServerHealth.GOOD }
+            .sortedWith(compareBy<OpenVpnRelay> { it.health.priority }.thenBy { it.measuredPingMs.takeIf { p -> p > 0 } ?: 999 })
+            .firstOrNull()
+
+        val perfectTotal = relays.count { it.health == ServerHealth.PERFECT }
+
+        val autoCard = VpnGateway(
+            id = "auto_fastest",
+            name = "Auto Best Perfect Server",
+            region = if (bestOverall != null) {
+                "Best: ${bestOverall.countryLong} • ${bestOverall.measuredPingMs}ms ($perfectTotal Perfect)"
+            } else if (warpMs > 0) {
+                "WARP Turbo Ready • ${warpMs}ms"
+            } else {
+                "Tap Scan to find lowest-ping node"
+            },
+            flagEmoji = "⚡",
+            countryCode = "AUTO",
+            engineMode = VpnEngineMode.AUTO_SMART,
+            protocolLabel = if (bestOverall != null) "Auto OpenVPN 3" else "Auto WARP + OpenVPN",
+            perfectCount = perfectTotal,
+            measuredPingMs = bestOverall?.measuredPingMs ?: warpMs,
+            health = when {
+                perfectTotal > 0 -> ServerHealth.PERFECT
+                bestOverall != null || warpMs > 0 -> ServerHealth.GOOD
+                relays.isEmpty() -> ServerHealth.SCANNING
+                else -> ServerHealth.OFFLINE
+            }
+        )
+
+        val warpCard = VpnGateway(
+            id = "warp_turbo",
+            name = "Cloudflare WARP Turbo",
+            region = if (warpMs > 0) "${warpMs}ms • Zero-Battery Nearest Edge" else "Checking Cloudflare Edge...",
+            flagEmoji = "🛡️",
+            countryCode = "WARP",
+            engineMode = VpnEngineMode.WIREGUARD_WARP,
+            endpointHostPort = "engage.cloudflareclient.com:2408",
+            protocolLabel = "WireGuard ChaCha20",
+            measuredPingMs = warpMs,
+            health = if (warpMs in 1..250) ServerHealth.PERFECT else if (warpMs > 0) ServerHealth.GOOD else ServerHealth.OFFLINE
+        )
+
+        if (relays.isEmpty()) return listOf(autoCard, warpCard)
 
         val grouped = relays.groupBy { it.countryShort.uppercase() }
         val countryCards = grouped.entries
             .mapNotNull { (cc, list) ->
-                val best = list.sortedWith(
-                    compareByDescending<OpenVpnRelay> { it.score }
-                        .thenBy { if (it.pingMs > 0) it.pingMs else 999 }
-                ).firstOrNull() ?: return@mapNotNull null
-
+                val sorted = list.sortedWith(
+                    compareBy<OpenVpnRelay> { it.health.priority }
+                        .thenBy { if (it.measuredPingMs > 0) it.measuredPingMs else 9999 }
+                        .thenByDescending { it.score }
+                )
+                val best = sorted.firstOrNull() ?: return@mapNotNull null
+                val perfCount = list.count { it.health == ServerHealth.PERFECT }
                 val mbps = (best.speedBps / 1_000_000.0).roundToInt().coerceAtLeast(1)
-                val pingTxt = if (best.pingMs in 1..900) "${best.pingMs}ms" else "Online"
+                val pingTxt = when {
+                    best.measuredPingMs > 0 -> "${best.measuredPingMs}ms"
+                    best.health == ServerHealth.SCANNING -> "Scanning"
+                    else -> "Offline"
+                }
                 VpnGateway(
                     id = "country_${cc.lowercase()}",
                     name = best.countryLong,
-                    region = "$pingTxt • ~$mbps Mbps • ${list.size} server(s)",
+                    region = "$pingTxt • ~$mbps Mbps • $perfCount/${list.size} Perfect",
                     flagEmoji = VpnGateways.flagForCode(cc),
                     countryCode = cc,
                     engineMode = VpnEngineMode.OPENVPN_COUNTRY,
-                    endpointHostPort = best.ip,
-                    protocolLabel = "OpenVPN 3 Encrypted",
+                    endpointHostPort = "${best.ip}:${best.port}",
+                    protocolLabel = if (best.isTcp) "OpenVPN TCP ${best.port}" else "OpenVPN UDP ${best.port}",
                     speedLabel = "$mbps Mbps",
-                    relayCount = list.size
+                    relayCount = list.size,
+                    perfectCount = perfCount,
+                    measuredPingMs = best.measuredPingMs,
+                    health = best.health
                 )
             }
-            .sortedByDescending { gw ->
-                relays.filter { it.countryShort.equals(gw.countryCode, ignoreCase = true) }
-                    .maxOfOrNull { it.score } ?: 0L
-            }
+            .sortedWith(
+                compareBy<VpnGateway> { it.health.priority }
+                    .thenBy { if (it.measuredPingMs > 0) it.measuredPingMs else 9999 }
+                    .thenByDescending { it.perfectCount }
+            )
 
-        return VpnGateways.staticDefaults + countryCards
+        return listOf(autoCard, warpCard) + countryCards
     }
 
     fun getOrderedRelaysForGateway(gateway: VpnGateway, relays: List<OpenVpnRelay>): List<OpenVpnRelay> {
@@ -119,10 +290,10 @@ class WarpProvisioner(context: Context) {
             relays.filter { it.countryShort.equals(gateway.countryCode, ignoreCase = true) }
         }
         return candidates.sortedWith(
-            compareBy<OpenVpnRelay> {
-                val ping = if (it.pingMs in 1..800) it.pingMs else 400
-                ping
-            }.thenByDescending { it.score }
+            compareBy<OpenVpnRelay> { it.health.priority }
+                .thenByDescending { it.isTcp }
+                .thenBy { if (it.measuredPingMs > 0) it.measuredPingMs else 9999 }
+                .thenByDescending { it.score }
         )
     }
 
@@ -138,20 +309,24 @@ class WarpProvisioner(context: Context) {
                 .filterNot { line ->
                     val lower = line.trim().lowercase()
                     lower.startsWith("resolv-retry") ||
-                        lower.startsWith("connect-retry-max") ||
+                        lower.startsWith("connect-retry") ||
                         lower.startsWith("dhcp-option dns") ||
+                        lower.startsWith("data-ciphers") ||
+                        lower.startsWith("tls-version-min") ||
                         lower.startsWith("reneg-sec")
                 }
                 .toMutableList()
 
-            // Fast failover & zero idle keepalive overhead
-            filtered.add(0, "resolv-retry 4")
-            filtered.add(1, "connect-retry 1 5")
+            filtered.add(0, "resolv-retry 3")
+            filtered.add(1, "connect-retry 1 4")
             filtered.add(2, "connect-retry-max 2")
             filtered.add(3, "server-poll-timeout 6")
             filtered.add(4, "reneg-sec 0")
+            filtered.add(5, "tls-version-min 1.0")
+            filtered.add(6, "data-ciphers AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305")
+            filtered.add(7, "data-ciphers-fallback AES-128-CBC")
             dnsIps.forEach { ip ->
-                filtered.add(5, "dhcp-option DNS $ip")
+                filtered.add(8, "dhcp-option DNS $ip")
             }
             filtered.joinToString("\n")
         }.getOrNull()
@@ -172,6 +347,24 @@ class WarpProvisioner(context: Context) {
             val countryShort = cols[6].trim().uppercase()
             if (ip.isBlank() || countryLong.isBlank() || countryShort.length != 2) continue
 
+            val decodedPreview = runCatching {
+                String(Base64.decode(ovpnB64, Base64.DEFAULT), Charsets.UTF_8).take(1200)
+            }.getOrNull() ?: continue
+
+            var parsedPort = 443
+            var isTcp = true
+            for (dLine in decodedPreview.lineSequence()) {
+                val dl = dLine.trim().lowercase()
+                if (dl.startsWith("proto ")) {
+                    isTcp = dl.contains("tcp")
+                } else if (dl.startsWith("remote ")) {
+                    val parts = dl.split(Regex("\\s+"))
+                    if (parts.size >= 3) {
+                        parsedPort = parts[2].toIntOrNull() ?: parsedPort
+                    }
+                }
+            }
+
             val score = cols[2].trim().toLongOrNull() ?: 0L
             val ping = cols[3].trim().toIntOrNull() ?: 999
             val speed = cols[4].trim().toLongOrNull() ?: 0L
@@ -180,12 +373,15 @@ class WarpProvisioner(context: Context) {
                 OpenVpnRelay(
                     hostName = cols[0].trim(),
                     ip = ip,
+                    port = parsedPort,
+                    isTcp = isTcp,
                     score = score,
-                    pingMs = ping,
+                    reportedPingMs = ping,
                     speedBps = speed,
                     countryLong = countryLong,
                     countryShort = countryShort,
-                    ovpnBase64 = ovpnB64
+                    ovpnBase64 = ovpnB64,
+                    health = ServerHealth.SCANNING
                 )
             )
         }
@@ -227,8 +423,8 @@ class WarpProvisioner(context: Context) {
         val url = URL("https://api.cloudflareclient.com/v0a2158/reg")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 10000
-            readTimeout = 10000
+            connectTimeout = 9000
+            readTimeout = 9000
             doOutput = true
             setRequestProperty("User-Agent", "okhttp/4.12.0")
             setRequestProperty("CF-Client-Version", "a-6.10-2158")
@@ -287,10 +483,6 @@ class WarpProvisioner(context: Context) {
             "162.159.195.1:1701"
         ).distinct().filter { it.contains(":") && !it.endsWith(":0") }
 
-    /**
-     * Builds zero-idle-battery WireGuard config: omits PersistentKeepalive so mobile radio stays
-     * asleep (0% idle wakeups) whenever screen is off or no background traffic flows.
-     */
     fun buildWireGuardConfig(
         creds: ProvisionedWarpCreds,
         endpointOverride: String,
@@ -362,7 +554,7 @@ class WarpProvisioner(context: Context) {
             requestMethod = "GET"
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
-            setRequestProperty("User-Agent", "MNSecureVPN/2.0")
+            setRequestProperty("User-Agent", "MNSecureVPN/2.1")
         }
         return try {
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }

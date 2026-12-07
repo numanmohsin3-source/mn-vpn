@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,11 +37,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.UploadFile
@@ -55,6 +58,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
@@ -79,6 +84,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.mn.vpn.model.DnsShieldMode
+import com.mn.vpn.model.ServerHealth
 import com.mn.vpn.model.VpnStatus
 import com.mn.vpn.ui.VpnViewModel
 import java.util.Locale
@@ -104,7 +110,6 @@ class MainActivity : ComponentActivity() {
             var showSecurityDialog by remember { mutableStateOf(false) }
             val lifecycleOwner = LocalLifecycleOwner.current
 
-            // Zero-battery background awareness: halt all UI/stats timers when screen off or backgrounded
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
@@ -117,10 +122,12 @@ class MainActivity : ComponentActivity() {
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
+            var pendingBestAction by remember { mutableStateOf(false) }
+
             val notifPermLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) {
-                viewModel.connect()
+                if (pendingBestAction) viewModel.connectBestPerfectAuto() else viewModel.connect()
             }
 
             val vpnPermLauncher = rememberLauncherForActivityResult(
@@ -132,12 +139,13 @@ class MainActivity : ComponentActivity() {
                     ) {
                         notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
-                        viewModel.connect()
+                        if (pendingBestAction) viewModel.connectBestPerfectAuto() else viewModel.connect()
                     }
                 }
             }
 
-            fun requestConnect() {
+            fun requestConnect(useBestPerfect: Boolean = false) {
+                pendingBestAction = useBestPerfect
                 val prep = viewModel.prepareVpnPermission()
                 if (prep != null) {
                     vpnPermLauncher.launch(prep)
@@ -146,7 +154,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else {
-                    viewModel.connect()
+                    if (useBestPerfect) viewModel.connectBestPerfectAuto() else viewModel.connect()
                 }
             }
 
@@ -212,7 +220,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                         Spacer(Modifier.width(4.dp))
                                         Text(
-                                            text = "0% Idle Battery • Zero Ads • Auto + Global",
+                                            text = "Live Server Scanner • 0% Idle Battery",
                                             color = GreenSafe,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold
@@ -239,7 +247,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // Connect Shield Card (Zero-GPU static ring when idle/connected!)
+                        // Connect Hero Card
                         val isConnected = state.status == VpnStatus.CONNECTED
                         val isBusy = state.status == VpnStatus.CONNECTING || state.status == VpnStatus.PROVISIONING
                         val ringColor by animateColorAsState(
@@ -258,24 +266,24 @@ class MainActivity : ComponentActivity() {
                                 .clip(RoundedCornerShape(22.dp))
                                 .background(CardDark)
                                 .border(1.dp, ringColor.copy(alpha = 0.45f), RoundedCornerShape(22.dp))
-                                .padding(vertical = 18.dp, horizontal = 16.dp),
+                                .padding(vertical = 16.dp, horizontal = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(132.dp)
+                                    .size(126.dp)
                                     .clip(CircleShape)
                                     .background(ringColor.copy(alpha = 0.14f))
                                     .border(3.dp, ringColor, CircleShape)
                                     .clickable(enabled = !isBusy) {
-                                        if (isConnected) viewModel.disconnect() else requestConnect()
+                                        if (isConnected) viewModel.disconnect() else requestConnect(false)
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isBusy) {
                                     CircularProgressIndicator(
                                         color = ringColor,
-                                        modifier = Modifier.size(50.dp),
+                                        modifier = Modifier.size(48.dp),
                                         strokeWidth = 4.dp
                                     )
                                 } else {
@@ -284,36 +292,36 @@ class MainActivity : ComponentActivity() {
                                             imageVector = Icons.Default.PowerSettingsNew,
                                             contentDescription = "Connect VPN",
                                             tint = ringColor,
-                                            modifier = Modifier.size(44.dp)
+                                            modifier = Modifier.size(42.dp)
                                         )
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
                                             text = if (isConnected) "DISCONNECT" else "CONNECT",
                                             color = ringColor,
-                                            fontSize = 12.sp,
+                                            fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Black
                                         )
                                     }
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
 
                             Text(
                                 text = when (state.status) {
                                     VpnStatus.CONNECTED -> "PROTECTED • IP CHANGED"
-                                    VpnStatus.PROVISIONING -> "FINDING FASTEST SERVER..."
-                                    VpnStatus.CONNECTING -> "ESTABLISHING ENCRYPTED TUNNEL..."
-                                    VpnStatus.ERROR -> "CONNECTION ERROR"
+                                    VpnStatus.PROVISIONING -> "SCANNING BEST SERVER..."
+                                    VpnStatus.CONNECTING -> "HANDSHAKING TUNNEL..."
+                                    VpnStatus.ERROR -> "CONNECTION ISSUE"
                                     VpnStatus.DISCONNECTED -> "NOT PROTECTED"
                                 },
                                 color = ringColor,
-                                fontSize = 14.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Black
                             )
                             Text(
                                 text = if (isConnected) {
-                                    "Duration: ${formatDuration(state.elapsedSeconds)} • ${state.activeNodeLabel.ifBlank { state.selectedGateway.name }}"
+                                    "${formatDuration(state.elapsedSeconds)} • ${state.activeNodeLabel.ifBlank { state.selectedGateway.name }}"
                                 } else {
                                     state.statusNote
                                 },
@@ -322,6 +330,31 @@ class MainActivity : ComponentActivity() {
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+
+                            if (!isConnected && !isBusy) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Button(
+                                    onClick = { requestConnect(useBestPerfect = true) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = GreenSafe,
+                                        contentColor = Color(0xFF04140B)
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = if (state.perfectServerCount > 0) {
+                                            "Connect Best Perfect Server (${state.perfectServerCount} Ready)"
+                                        } else {
+                                            "Auto Scan & Connect"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
 
                             state.errorMessage?.let { err ->
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -345,25 +378,77 @@ class MainActivity : ComponentActivity() {
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceEvenly
                                 ) {
-                                    TrafficStatPill(
-                                        icon = Icons.Default.ArrowDownward,
-                                        label = "Download",
-                                        value = formatBytes(state.rxBytes),
-                                        tint = GreenSafe
+                                    TrafficStatPill(Icons.Default.ArrowDownward, "Download", formatBytes(state.rxBytes), GreenSafe)
+                                    TrafficStatPill(Icons.Default.ArrowUpward, "Upload", formatBytes(state.txBytes), CyanGlow)
+                                }
+                            }
+                        }
+
+                        // Live Scanner Status & Auto-Scan Control Bar
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = CardDark,
+                            border = BorderStroke(1.dp, CyanGlow.copy(alpha = 0.30f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                        if (state.isScanning) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CyanGlow)
+                                        } else {
+                                            Icon(Icons.Default.Radar, contentDescription = null, tint = GreenSafe, modifier = Modifier.size(18.dp))
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = state.scanSummaryText,
+                                            color = Color.White,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    OutlinedButton(
+                                        onClick = { viewModel.scanAllServers(forceDirectoryRefresh = true) },
+                                        enabled = !state.isScanning,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Scan Now", fontSize = 11.sp, color = CyanGlow, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Auto-Scan Live Servers (highlights PERFECT)",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp
                                     )
-                                    TrafficStatPill(
-                                        icon = Icons.Default.ArrowUpward,
-                                        label = "Upload",
-                                        value = formatBytes(state.txBytes),
-                                        tint = CyanGlow
+                                    Switch(
+                                        checked = state.autoScanEnabled,
+                                        onCheckedChange = { viewModel.toggleAutoScan(it) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = GreenSafe
+                                        )
                                     )
                                 }
                             }
                         }
 
-                        // Live Public IP & Location Verification Card
+                        // Live Public IP Card
                         Surface(
-                            shape = RoundedCornerShape(18.dp),
+                            shape = RoundedCornerShape(16.dp),
                             color = CardDark,
                             border = BorderStroke(1.dp, Color(0xFF1F2937)),
                             modifier = Modifier.fillMaxWidth()
@@ -379,73 +464,44 @@ class MainActivity : ComponentActivity() {
                                             imageVector = Icons.Default.Public,
                                             contentDescription = null,
                                             tint = if (isConnected) GreenSafe else CyanGlow,
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(19.dp)
                                         )
                                         Spacer(modifier = Modifier.width(8.dp))
                                         Text(
                                             text = if (isConnected) "Active VPN Public IP" else "Your Current Public IP",
                                             color = Color.White,
-                                            fontSize = 13.5.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = FontWeight.Bold
                                         )
                                     }
                                     IconButton(
                                         onClick = { viewModel.refreshPublicIp(isInitial = false) },
-                                        modifier = Modifier.size(30.dp)
+                                        modifier = Modifier.size(28.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Refresh IP",
-                                            tint = CyanGlow,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        Icon(Icons.Default.Refresh, contentDescription = "Refresh IP", tint = CyanGlow, modifier = Modifier.size(18.dp))
                                     }
                                 }
-
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = state.publicIpInfo.ip,
                                     color = if (isConnected) GreenSafe else CyanGlow,
-                                    fontSize = 19.sp,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.Black
                                 )
                                 val locText = listOf(state.publicIpInfo.city, state.publicIpInfo.country, state.publicIpInfo.isp)
                                     .filter { it.isNotBlank() }
                                     .joinToString(" • ")
                                 if (locText.isNotBlank()) {
-                                    Text(
-                                        text = locText,
-                                        color = Color(0xFF94A3B8),
-                                        fontSize = 11.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                if (isConnected && state.originalIp.isNotBlank() && state.originalIp != state.publicIpInfo.ip && state.publicIpInfo.isLoaded) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "Real IP (${state.originalIp}) hidden • Country Active!",
-                                        color = GreenSafe,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    Text(text = locText, color = Color(0xFF94A3B8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
 
                         // DNS Security Shield Selector
-                        Text(
-                            text = "Encrypted DNS Shield",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Text("Encrypted DNS Shield", color = Color(0xFF94A3B8), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             DnsShieldMode.entries.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     pair.forEach { dns ->
                                         val selected = state.selectedDns == dns
                                         Surface(
@@ -454,37 +510,19 @@ class MainActivity : ComponentActivity() {
                                                 .clickable { viewModel.selectDns(dns) },
                                             shape = RoundedCornerShape(14.dp),
                                             color = if (selected) CyanGlow.copy(alpha = 0.16f) else CardDark,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (selected) CyanGlow else Color(0xFF1F2937)
-                                            )
+                                            border = BorderStroke(1.dp, if (selected) CyanGlow else Color(0xFF1F2937))
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
+                                            Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 Icon(
                                                     imageVector = Icons.Default.Dns,
                                                     contentDescription = null,
                                                     tint = if (selected) CyanGlow else Color(0xFF64748B),
-                                                    modifier = Modifier.size(18.dp)
+                                                    modifier = Modifier.size(17.dp)
                                                 )
                                                 Spacer(modifier = Modifier.width(8.dp))
                                                 Column {
-                                                    Text(
-                                                        text = dns.label,
-                                                        color = Color.White,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        maxLines = 1
-                                                    )
-                                                    Text(
-                                                        text = dns.subtitle,
-                                                        color = Color(0xFF94A3B8),
-                                                        fontSize = 10.sp,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
+                                                    Text(dns.label, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                                    Text(dns.subtitle, color = Color(0xFF94A3B8), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 }
                                             }
                                         }
@@ -493,46 +531,23 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        // Live Country & Auto Gateways
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Select Country or Auto (${state.gateways.size})",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(enabled = !state.isLoadingServers) {
-                                        viewModel.refreshServerDirectory(forceRefresh = true)
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Refresh Countries",
-                                    tint = CyanGlow,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = if (state.isLoadingServers) "Updating..." else "Refresh List",
-                                    color = CyanGlow,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
+                        // Sorted Live Country Servers (PERFECT first!)
+                        Text(
+                            text = "Scanned Servers (${state.gateways.size}) — Best First",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
 
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             state.gateways.forEach { gw ->
                                 val selected = !state.useCustomConfig && state.selectedGateway.id == gw.id
+                                val healthColor = when (gw.health) {
+                                    ServerHealth.PERFECT -> GreenSafe
+                                    ServerHealth.GOOD -> AmberWarn
+                                    ServerHealth.SCANNING -> CyanGlow
+                                    ServerHealth.OFFLINE -> RedErr
+                                }
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -542,37 +557,58 @@ class MainActivity : ComponentActivity() {
                                     border = BorderStroke(1.dp, if (selected) GreenSafe else Color(0xFF1F2937))
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                            Text(text = gw.flagEmoji, fontSize = 24.sp)
-                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Text(text = gw.flagEmoji, fontSize = 23.sp)
+                                            Spacer(modifier = Modifier.width(10.dp))
                                             Column {
                                                 Text(
                                                     text = gw.name,
                                                     color = Color.White,
-                                                    fontSize = 14.sp,
+                                                    fontSize = 13.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "${gw.region} • ${gw.protocolLabel}",
+                                                    text = gw.region,
                                                     color = Color(0xFF94A3B8),
-                                                    fontSize = 11.sp,
+                                                    fontSize = 10.5.sp,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         }
-                                        if (selected) {
-                                            Icon(
-                                                imageVector = Icons.Default.CheckCircle,
-                                                contentDescription = "Selected",
-                                                tint = GreenSafe
-                                            )
+                                        Spacer(Modifier.width(6.dp))
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = healthColor.copy(alpha = 0.16f)
+                                            ) {
+                                                Text(
+                                                    text = if (gw.measuredPingMs > 0 && gw.health != ServerHealth.OFFLINE) {
+                                                        "${gw.health.label} ${gw.measuredPingMs}ms"
+                                                    } else {
+                                                        gw.health.label
+                                                    },
+                                                    color = healthColor,
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.Black,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            if (selected) {
+                                                Spacer(Modifier.width(6.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.CheckCircle,
+                                                    contentDescription = "Selected",
+                                                    tint = GreenSafe,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -605,11 +641,10 @@ class MainActivity : ComponentActivity() {
                         title = { Text("MN Secure VPN Protection", fontWeight = FontWeight.Bold) },
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                SecuritySpecRow("Multi-Country Engine", "OpenVPN 3 C++ (Live Relay Auto-Failover)")
-                                SecuritySpecRow("Turbo Engine", "WireGuard ChaCha20 (Curve25519)")
-                                SecuritySpecRow("Battery Mode", "0% Idle Keepalive • No Background Loops")
+                                SecuritySpecRow("Multi-Country Engine", "OpenVPN 3 C++ (Legacy+AEAD + Failover)")
+                                SecuritySpecRow("Server Scanner", "Parallel Live TCP/Ping Reachability")
+                                SecuritySpecRow("Battery Mode", "0% Idle Keepalive • Stops in Background")
                                 SecuritySpecRow("Ads & Trackers", "0 Ads • 0 Trackers (100% Clean)")
-                                SecuritySpecRow("Storage / Contacts", "NOT Requested")
                             }
                         },
                         confirmButton = {
@@ -631,10 +666,7 @@ private fun TrafficStatPill(
     value: String,
     tint: Color
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = CardAlt
-    ) {
+    Surface(shape = RoundedCornerShape(14.dp), color = CardAlt) {
         Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -651,10 +683,7 @@ private fun TrafficStatPill(
 
 @Composable
 private fun SecuritySpecRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(text = label, color = Color(0xFF94A3B8), fontSize = 12.sp)
         Text(text = value, color = GreenSafe, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
@@ -675,7 +704,7 @@ private fun CustomWireGuardDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Paste your WireGuard [Interface] & [Peer] config, or switch back to Built-in Auto/Country servers.",
+                    text = "Paste your WireGuard [Interface] & [Peer] config, or switch back to Scanned Auto/Country servers.",
                     fontSize = 12.sp,
                     color = Color(0xFF94A3B8)
                 )
