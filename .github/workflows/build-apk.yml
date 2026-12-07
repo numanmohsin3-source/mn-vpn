@@ -61,8 +61,8 @@ jobs:
 
       - name: Build APKs (Debug & Release)
         run: |
-          gradle assembleDebug assembleRelease --no-daemon --stacktrace > build.log 2>&1 || {
-            tail -n 80 build.log
+          gradle assembleDebug assembleRelease --no-daemon > build.log 2>&1 || {
+            grep -n -C 5 -E "(^e: |FAILURE:|What went wrong|Could not|Execution failed)" build.log | head -n 120 || tail -n 100 build.log
             exit 1
           }
 
