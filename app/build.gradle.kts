@@ -12,8 +12,8 @@ android {
         applicationId = "com.mn.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -23,9 +23,10 @@ android {
             val ksPath = System.getenv("KEYSTORE_PATH")
             if (!ksPath.isNullOrBlank()) {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "android123"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "mnvpn"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "android123"
+                // No hard-coded fallback passwords: they must come from CI secrets.
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
             }
         }
     }

@@ -1,0 +1,39 @@
+name: Refresh server list mirror
+
+# Mirrors the public VPN Gate server directory into this repo's "servers" release, so the app
+# can still load servers on networks where www.vpngate.net is blocked.
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/refresh-servers.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and validate list
+        run: |
+          curl -fsSL --retry 3 --max-time 60 -A "MNSecureVPN-mirror" -o vpngate.csv https://www.vpngate.net/api/iphone/
+          rows=$(grep -c "OpenVPN_ConfigData_Base64\|^vpn" vpngate.csv || true)
+          echo "rows=$rows size=$(wc -c < vpngate.csv)"
+          grep -q "OpenVPN_ConfigData_Base64" vpngate.csv
+          [ "$rows" -ge 20 ]
+
+      - name: Publish to "servers" release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view servers >/dev/null 2>&1 || gh release create servers \
+            --title "Server list mirror" \
+            --notes "Auto-refreshed copy of the public VPN Gate directory used by MN Secure VPN." \
+            --latest=false
+          gh release upload servers vpngate.csv --clobber

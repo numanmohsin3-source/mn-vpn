@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
+import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -531,6 +533,33 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
+                        // Kill Switch: Android's own "Always-on VPN + Block connections without VPN"
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    runCatching {
+                                        startActivity(Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                    }
+                                },
+                            shape = RoundedCornerShape(14.dp),
+                            color = CardDark,
+                            border = BorderStroke(1.dp, Color(0xFF1F2937))
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = GreenSafe, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Kill Switch (Always-on VPN)", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "Tap ⚙ next to MN Secure VPN → turn on Always-on VPN + Block connections without VPN",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                        }
+
                         // Sorted Live Country Servers (PERFECT first!)
                         Text(
                             text = "Scanned Servers (${state.gateways.size}) — Best First",
@@ -643,6 +672,8 @@ class MainActivity : ComponentActivity() {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SecuritySpecRow("Multi-Country Engine", "OpenVPN 3 C++ (Legacy+AEAD + Failover)")
                                 SecuritySpecRow("Server Scanner", "Parallel Live TCP/Ping Reachability")
+                                SecuritySpecRow("Leak Protection", "Forced DNS Shield • IPv6 blocked/tunneled")
+                                SecuritySpecRow("Key Storage", "Android Keystore AES-256-GCM")
                                 SecuritySpecRow("Battery Mode", "0% Idle Keepalive • Stops in Background")
                                 SecuritySpecRow("Ads & Trackers", "0 Ads • 0 Trackers (100% Clean)")
                             }
