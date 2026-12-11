@@ -1,0 +1,20 @@
+name: Inspect OpenVPN AAR
+on:
+  push:
+    branches: [ ci-inspect ]
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - run: |
+          curl -fsSL -o lib.aar https://repo1.maven.org/maven2/io/github/tim06/openvpn/1.1.3/openvpn-1.1.3.aar
+          curl -fsSL https://repo1.maven.org/maven2/io/github/tim06/openvpn/1.1.3/openvpn-1.1.3.pom
+          unzip -oq lib.aar -d aar && ls -R aar | head -40
+          unzip -oq aar/classes.jar -d cls
+          ls cls/net/openvpn/ovpn3 | head -100
+          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_OpenVPNClient
+          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_Config | head -80
+          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_TransportStats || true
+          for so in $(find aar/jni -name '*.so'); do echo "$so"; strings "$so" | grep -iE "^OpenVPN core 3|core [0-9]+\.[0-9]+|openvpn3 [0-9]" | head -3; done
