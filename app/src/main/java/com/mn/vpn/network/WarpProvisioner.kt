@@ -9,6 +9,7 @@ import com.mn.vpn.model.ServerHealth
 import com.mn.vpn.model.VpnEngineMode
 import com.mn.vpn.model.VpnGateway
 import com.mn.vpn.model.VpnGateways
+import com.mn.vpn.security.SecureStore
 import com.wireguard.crypto.KeyPair
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -32,7 +33,8 @@ data class ProvisionedWarpCreds(
     val privateKey: String,
     val clientIpv4: String,
     val peerPublicKey: String,
-    val defaultEndpoint: String
+    val defaultEndpoint: String,
+    val clientIpv6: String = ""
 )
 
 data class ScanSummary(
@@ -45,6 +47,7 @@ class WarpProvisioner(private val context: Context) {
 
     private val appCtx = context.applicationContext
     private val prefs = appCtx.getSharedPreferences("mn_vpn_secure_prefs", Context.MODE_PRIVATE)
+    private val secure = SecureStore(appCtx)
 
     @Volatile
     private var cachedRelays: List<OpenVpnRelay> = emptyList()
@@ -70,9 +73,14 @@ class WarpProvisioner(private val context: Context) {
                 }
             }
 
-            val fetched = runCatching {
-                httpGet("https://www.vpngate.net/api/iphone/", timeoutMs = 12000)
-            }.getOrNull()
+            var fetched: String? = null
+            for (source in SERVER_LIST_SOURCES) {
+                val body = runCatching { httpGet(source, timeoutMs = 12000) }.getOrNull()
+                if (!body.isNullOrBlank() && body.contains("OpenVPN_ConfigData_Base64")) {
+                    fetched = body
+                    break
+                }
+            }
 
             if (!fetched.isNullOrBlank()) {
                 val live = parseVpnGateCsv(fetched)
@@ -297,13 +305,12 @@ class WarpProvisioner(private val context: Context) {
         )
     }
 
-    fun decodeAndPatchOvpn(relay: OpenVpnRelay, dns: DnsShieldMode): String? {
+    fun decodeAndPatchOvpn(relay: OpenVpnRelay): String? {
         return runCatching {
             val rawBytes = Base64.decode(relay.ovpnBase64, Base64.DEFAULT)
             val rawText = String(rawBytes, Charsets.UTF_8)
             if (!rawText.contains("<ca>")) return@runCatching null
 
-            val dnsIps = dns.dnsIp.split(",").map { it.trim() }.filter { it.isNotBlank() }
             val filtered = rawText.lineSequence()
                 .map { it.trimEnd() }
                 .filterNot { line ->
@@ -320,14 +327,12 @@ class WarpProvisioner(private val context: Context) {
             filtered.add(0, "resolv-retry 3")
             filtered.add(1, "connect-retry 1 4")
             filtered.add(2, "connect-retry-max 2")
-            filtered.add(3, "server-poll-timeout 6")
+            filtered.add(3, "server-poll-timeout 12")
             filtered.add(4, "reneg-sec 0")
             filtered.add(5, "tls-version-min 1.0")
-            filtered.add(6, "data-ciphers AES-128-CBC:AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305")
+            // Strongest ciphers first; legacy AES-128-CBC only as a last resort for old servers.
+            filtered.add(6, "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC")
             filtered.add(7, "data-ciphers-fallback AES-128-CBC")
-            dnsIps.forEach { ip ->
-                filtered.add(8, "dhcp-option DNS $ip")
-            }
             filtered.joinToString("\n")
         }.getOrNull()
     }
@@ -389,8 +394,10 @@ class WarpProvisioner(private val context: Context) {
     }
 
     suspend fun getOrCreateWarpCreds(): ProvisionedWarpCreds = withContext(Dispatchers.IO) {
-        val savedPriv = prefs.getString("wg_priv", null)
+        // Private key is kept encrypted by the Android Keystore (older plain values migrate here).
+        val savedPriv = secure.getString("wg_priv")
         val savedV4 = prefs.getString("wg_v4", null)
+        val savedV6 = prefs.getString("wg_v6", null).orEmpty()
         val savedPeer = prefs.getString("wg_peer_pub", null)
         val savedEndpoint = prefs.getString("wg_endpoint", null)
 
@@ -401,7 +408,8 @@ class WarpProvisioner(private val context: Context) {
                 privateKey = savedPriv,
                 clientIpv4 = normalizeCidr(savedV4),
                 peerPublicKey = savedPeer,
-                defaultEndpoint = savedEndpoint
+                defaultEndpoint = savedEndpoint,
+                clientIpv6 = savedV6
             )
         }
 
@@ -450,6 +458,7 @@ class WarpProvisioner(private val context: Context) {
         val iface = cfg.getJSONObject("interface")
         val addrs = iface.getJSONObject("addresses")
         val v4Raw = addrs.getString("v4")
+        val v6Raw = addrs.optString("v6", "")
         val peers = cfg.getJSONArray("peers")
         val peer0 = peers.getJSONObject(0)
         val peerPub = peer0.getString("public_key")
@@ -459,9 +468,11 @@ class WarpProvisioner(private val context: Context) {
         val resolvedEp = epV4 ?: epHost ?: "162.159.192.1:2408"
 
         val normalizedV4 = normalizeCidr(v4Raw)
+        val normalizedV6 = if (v6Raw.isNotBlank()) normalizeCidr(v6Raw, v6 = true) else ""
+        secure.putString("wg_priv", privB64)
         prefs.edit()
-            .putString("wg_priv", privB64)
             .putString("wg_v4", normalizedV4)
+            .putString("wg_v6", normalizedV6)
             .putString("wg_peer_pub", peerPub)
             .putString("wg_endpoint", resolvedEp)
             .apply()
@@ -470,7 +481,8 @@ class WarpProvisioner(private val context: Context) {
             privateKey = privB64,
             clientIpv4 = normalizedV4,
             peerPublicKey = peerPub,
-            defaultEndpoint = resolvedEp
+            defaultEndpoint = resolvedEp,
+            clientIpv6 = normalizedV6
         )
     }
 
@@ -489,30 +501,37 @@ class WarpProvisioner(private val context: Context) {
         dns: DnsShieldMode
     ): String {
         val endpoint = endpointOverride.ifBlank { creds.defaultEndpoint }
+        // Route IPv6 too, so IPv6 traffic cannot leak outside the tunnel.
+        val address = if (creds.clientIpv6.isNotBlank()) {
+            "${creds.clientIpv4}, ${creds.clientIpv6}"
+        } else {
+            creds.clientIpv4
+        }
         return """
             [Interface]
             PrivateKey = ${creds.privateKey}
-            Address = ${creds.clientIpv4}
+            Address = $address
             DNS = ${dns.dnsIp}
             MTU = 1280
 
             [Peer]
             PublicKey = ${creds.peerPublicKey}
             Endpoint = $endpoint
-            AllowedIPs = 0.0.0.0/0
+            AllowedIPs = 0.0.0.0/0, ::/0
         """.trimIndent()
     }
 
     fun saveCustomConfig(confText: String) {
-        prefs.edit().putString("custom_wg_conf", confText).apply()
+        secure.putString("custom_wg_conf", confText.ifBlank { null })
     }
 
-    fun loadCustomConfig(): String = prefs.getString("custom_wg_conf", "") ?: ""
+    fun loadCustomConfig(): String = secure.getString("custom_wg_conf") ?: ""
 
     fun clearProvisionedCache() {
+        secure.remove("wg_priv")
         prefs.edit()
-            .remove("wg_priv")
             .remove("wg_v4")
+            .remove("wg_v6")
             .remove("wg_peer_pub")
             .remove("wg_endpoint")
             .apply()
@@ -554,18 +573,29 @@ class WarpProvisioner(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
-            setRequestProperty("User-Agent", "MNSecureVPN/2.1")
+            setRequestProperty("User-Agent", "MNSecureVPN/2.2")
+            instanceFollowRedirects = true
         }
         return try {
+            val code = conn.responseCode
+            if (code !in 200..299) error("HTTP $code")
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun normalizeCidr(ip: String): String {
+    private fun normalizeCidr(ip: String, v6: Boolean = false): String {
         val trimmed = ip.trim()
-        return if (trimmed.contains("/")) trimmed else "$trimmed/32"
+        return if (trimmed.contains("/")) trimmed else if (v6) "$trimmed/128" else "$trimmed/32"
+    }
+
+    companion object {
+        private val SERVER_LIST_SOURCES = listOf(
+            "https://www.vpngate.net/api/iphone/",
+            // Refreshed every few hours by this repo's GitHub Action; reachable where vpngate.net is blocked.
+            "https://github.com/numanmohsin3-source/mn-vpn/releases/download/servers/vpngate.csv"
+        )
     }
 
     private fun randomAlphaNum(len: Int): String {

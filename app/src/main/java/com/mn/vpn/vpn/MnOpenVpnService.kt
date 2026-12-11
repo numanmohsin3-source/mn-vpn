@@ -51,6 +51,21 @@ object MnOpenVpnBus {
     @Volatile
     var activeClient: MnOpenVpnClient? = null
 
+    private val recentLog = ArrayDeque<String>()
+
+    @Synchronized
+    fun appendLog(line: String) {
+        if (line.isBlank()) return
+        if (recentLog.size >= 40) recentLog.removeFirst()
+        recentLog.addLast(line.trim())
+    }
+
+    @Synchronized
+    fun lastLogLines(n: Int = 3): String = recentLog.toList().takeLast(n).joinToString(" | ")
+
+    @Synchronized
+    fun clearLog() = recentLog.clear()
+
     fun publish(state: OvpnState, phase: String = "", error: String = "") {
         _snapshot.value = _snapshot.value.copy(
             state = state,
@@ -74,6 +89,13 @@ class MnOpenVpnService : VpnService() {
     private var activeClient: MnOpenVpnClient? = null
     private var tunFd: ParcelFileDescriptor? = null
 
+    // Every engine start gets a new generation. A finished old engine thread must not
+    // stop the service or close the tunnel of a newer engine (this used to kill failover).
+    @Volatile
+    private var generation: Int = 0
+    private var forcedDns: List<String> = emptyList()
+    private var sessionName: String = "MN Secure VPN"
+
     private data class RouteCidr(val ip: String, val prefix: Int, val include: Boolean)
 
     @Volatile
@@ -94,6 +116,9 @@ class MnOpenVpnService : VpnService() {
 
         val configText = intent?.getStringExtra(EXTRA_CONFIG).orEmpty()
         val serverName = intent?.getStringExtra(EXTRA_SERVER_NAME) ?: "MN Secure VPN"
+        forcedDns = intent?.getStringArrayListExtra(EXTRA_DNS).orEmpty()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
         if (configText.isBlank()) {
             MnOpenVpnBus.publish(OvpnState.ERROR, "Empty config", "Missing OpenVPN profile")
             stopSelf()
@@ -109,7 +134,9 @@ class MnOpenVpnService : VpnService() {
         stopActiveEngineOnly()
         resetTunParams()
 
+        MnOpenVpnBus.clearLog()
         MnOpenVpnBus.publish(OvpnState.CONNECTING, "Initializing OpenVPN 3 ($serverName)...")
+        val myGen = ++generation
         val client = MnOpenVpnClient(this, serverName, configText)
         activeClient = client
         MnOpenVpnBus.activeClient = client
@@ -117,16 +144,21 @@ class MnOpenVpnService : VpnService() {
         vpnThread = Thread({
             try {
                 client.runLoop()
+            } catch (t: Throwable) {
+                MnOpenVpnBus.publish(OvpnState.ERROR, "Engine error", t.message ?: t.javaClass.simpleName)
             } finally {
-                MnOpenVpnBus.activeClient = null
-                activeClient = null
-                runCatching { tunFd?.close() }
-                tunFd = null
-                if (MnOpenVpnBus.snapshot.value.state != OvpnState.ERROR) {
-                    MnOpenVpnBus.publish(OvpnState.DISCONNECTED, "Disconnected")
+                // Only the current engine may tear the service down.
+                if (myGen == generation) {
+                    MnOpenVpnBus.activeClient = null
+                    activeClient = null
+                    runCatching { tunFd?.close() }
+                    tunFd = null
+                    if (MnOpenVpnBus.snapshot.value.state != OvpnState.ERROR) {
+                        MnOpenVpnBus.publish(OvpnState.DISCONNECTED, "Disconnected")
+                    }
+                    stopForegroundCompat()
+                    stopSelf()
                 }
-                stopForegroundCompat()
-                stopSelf()
             }
         }, "MnOvpn3Thread").apply {
             isDaemon = true
@@ -135,6 +167,7 @@ class MnOpenVpnService : VpnService() {
     }
 
     private fun stopActiveEngineOnly() {
+        generation++
         runCatching { activeClient?.stop() }
         MnOpenVpnBus.activeClient = null
         activeClient = null
@@ -222,6 +255,10 @@ class MnOpenVpnService : VpnService() {
         routesV6.add(RouteCidr(parts[0], prefix, include))
     }
 
+    internal fun setSessionName(name: String) {
+        if (name.isNotBlank()) sessionName = name.take(60)
+    }
+
     internal fun getLocalNetworksVec(ipv6: Boolean): ClientAPI_StringVec {
         val vec = ClientAPI_StringVec()
         runCatching {
@@ -252,11 +289,9 @@ class MnOpenVpnService : VpnService() {
             }
         }
 
-        if (dnsList.isEmpty()) {
-            dnsList.add("1.1.1.1")
-            dnsList.add("1.0.0.1")
-        }
-        dnsList.forEach { dns ->
+        // DNS Shield: the user's chosen resolvers always win over server-pushed DNS (no DNS leaks).
+        val dnsToUse = forcedDns.ifEmpty { dnsList.toList() }.ifEmpty { listOf("1.1.1.1", "1.0.0.1") }
+        dnsToUse.forEach { dns ->
             runCatching { builder.addDnsServer(dns) }
         }
         builder.setMtu(mtu)
@@ -279,6 +314,15 @@ class MnOpenVpnService : VpnService() {
             }
         }
 
+        // IPv6 leak protection: send IPv6 into the tunnel. If the server gives no IPv6,
+        // the tunnel drops it, so no IPv6 traffic can escape outside the VPN.
+        val v6Includes = routesV6.filter { it.include }
+        if (localIpv6 != null && v6Includes.isNotEmpty()) {
+            for (r in v6Includes) runCatching { builder.addRoute(r.ip, r.prefix) }
+        } else {
+            runCatching { builder.addRoute("::", 0) }
+        }
+
         domain?.let { builder.addSearchDomain(it) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
             builder.setUnderlyingNetworks(null)
@@ -286,9 +330,9 @@ class MnOpenVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
-        // Keep self out of VPN socket loop
-        runCatching { builder.addDisallowedApplication(packageName) }
-        builder.setSession("MN Secure VPN")
+        // OpenVPN's own sockets are protected via socket_protect(), so this app's other
+        // traffic (IP check, server list) goes through the tunnel like every other app.
+        builder.setSession(sessionName)
 
         val pfd = builder.establish() ?: return -1
         tunFd = pfd
@@ -347,14 +391,17 @@ class MnOpenVpnService : VpnService() {
         const val ACTION_STOP = "com.mn.vpn.OVPN_STOP"
         const val EXTRA_CONFIG = "extra_ovpn_cfg"
         const val EXTRA_SERVER_NAME = "extra_server_name"
+        const val EXTRA_DNS = "extra_dns_list"
         private const val CHANNEL_ID = "mn_vpn_channel"
         private const val NOTIF_ID = 4412
 
-        fun start(context: Context, serverName: String, ovpnConfig: String) {
+        fun start(context: Context, serverName: String, ovpnConfig: String, dns: List<String>) {
+            MnOpenVpnBus.publish(OvpnState.CONNECTING, "Starting $serverName...")
             val intent = Intent(context, MnOpenVpnService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_SERVER_NAME, serverName)
                 putExtra(EXTRA_CONFIG, ovpnConfig)
+                putStringArrayListExtra(EXTRA_DNS, ArrayList(dns))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -397,8 +444,8 @@ class MnOpenVpnClient(
             enableLegacyAlgorithms = true
             enableNonPreferredDCAlgorithms = true
             tlsCertProfileOverride = "legacy"
-            googleDnsFallback = true
-            connTimeout = 10
+            googleDnsFallback = false
+            connTimeout = 20
         }
 
         val eval = eval_config(cfg)
@@ -414,8 +461,10 @@ class MnOpenVpnClient(
         MnOpenVpnBus.publish(OvpnState.CONNECTING, "Dialing $serverName...")
         val status = connect()
         if (status.error) {
-            val msg = status.message ?: "Handshake failed"
-            MnOpenVpnBus.publish(OvpnState.ERROR, "Failed: $msg", msg)
+            val detail = MnOpenVpnBus.lastLogLines(2)
+            val base = status.message ?: "Handshake failed"
+            val msg = if (detail.isNotBlank()) "$base ($detail)" else base
+            MnOpenVpnBus.publish(OvpnState.ERROR, "Failed: $base", msg)
         }
     }
 
@@ -498,6 +547,29 @@ class MnOpenVpnClient(
         return true
     }
 
+    // OpenVPN core 3.8 calls these while building the tunnel. Their library defaults return
+    // false, which aborted every connection with "tun_builder_set_session_name failed".
+    override fun tun_builder_set_session_name(name: String?): Boolean {
+        if (!name.isNullOrBlank()) service.setSessionName(name)
+        return true
+    }
+
+    override fun tun_builder_set_route_metric_default(metric: Int): Boolean = true
+
+    override fun tun_builder_set_allow_family(af: Int, allow: Boolean): Boolean = true
+
+    override fun tun_builder_set_adapter_domain_suffix(name: String?): Boolean = true
+
+    override fun tun_builder_add_wins_server(address: String?): Boolean = true
+
+    override fun tun_builder_add_proxy_bypass(bypassHost: String?): Boolean = true
+
+    override fun tun_builder_set_proxy_auto_config_url(url: String?): Boolean = true
+
+    override fun tun_builder_set_proxy_http(host: String?, port: Int): Boolean = true
+
+    override fun tun_builder_set_proxy_https(host: String?, port: Int): Boolean = true
+
     override fun tun_builder_establish(): Int {
         return service.establishTunFd()
     }
@@ -533,6 +605,7 @@ class MnOpenVpnClient(
     }
 
     override fun log(arg0: ClientAPI_LogInfo?) {
-        // Silent in production; events report all needed lifecycle steps cleanly
+        // Kept in memory only (never written to disk) so failures can show a real reason.
+        arg0?.text?.let { MnOpenVpnBus.appendLog(it) }
     }
 }

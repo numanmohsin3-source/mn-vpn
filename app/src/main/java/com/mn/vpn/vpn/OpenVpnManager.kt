@@ -8,8 +8,8 @@ class OpenVpnManager(context: Context) {
 
     val busState: StateFlow<OvpnBusSnapshot> = MnOpenVpnBus.snapshot
 
-    fun start(serverLabel: String, rawOvpnConfig: String) {
-        MnOpenVpnService.start(appCtx, serverLabel, rawOvpnConfig)
+    fun start(serverLabel: String, rawOvpnConfig: String, dns: List<String>) {
+        MnOpenVpnService.start(appCtx, serverLabel, rawOvpnConfig, dns)
     }
 
     fun stop() {

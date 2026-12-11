@@ -16,6 +16,7 @@ import com.mn.vpn.model.VpnGateway
 import com.mn.vpn.model.VpnGateways
 import com.mn.vpn.model.VpnStatus
 import com.mn.vpn.network.WarpProvisioner
+import com.mn.vpn.vpn.MnOpenVpnBus
 import com.mn.vpn.vpn.OpenVpnManager
 import com.mn.vpn.vpn.OvpnState
 import com.mn.vpn.vpn.WireGuardManager
@@ -74,6 +75,13 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
     private var connectedAtMs: Long = 0L
 
     init {
+        if (MnOpenVpnBus.snapshot.value.state == OvpnState.CONNECTED) {
+            activeBackendIsOpenVpn = true
+            connectedAtMs = System.currentTimeMillis()
+            _uiState.update {
+                it.copy(status = VpnStatus.CONNECTED, statusNote = MnOpenVpnBus.snapshot.value.phaseText)
+            }
+        }
         observeOpenVpnBus()
         refreshPublicIp(isInitial = true)
         scanAllServers(forceDirectoryRefresh = true)
@@ -371,22 +379,22 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             var handshakeOk = false
-            repeat(8) {
+            for (step in 0 until 16) {
                 delay(500L)
                 val rx = wgManager.getStatistics()?.totalRx() ?: 0L
                 if (rx > 0L) {
                     handshakeOk = true
-                    return@repeat
+                    break
                 }
             }
 
-            if (handshakeOk || configCandidates.size == 1) {
+            if (handshakeOk) {
                 onTunnelConnected(label = label, isOpenVpn = false)
                 return
             }
         }
         wgManager.disconnect()
-        error("UDP WireGuard blocked on current network.")
+        error("WireGuard server did not answer (UDP may be blocked on this network).")
     }
 
     private suspend fun connectBestOpenVpnWithFailover(gateway: VpnGateway, dns: DnsShieldMode) {
@@ -394,14 +402,16 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         val ordered = provisioner.getOrderedRelaysForGateway(gateway, cachedRelays)
             .filter { it.health != ServerHealth.OFFLINE }
             .ifEmpty { provisioner.getOrderedRelaysForGateway(gateway, cachedRelays) }
-            .take(5)
+            .take(6)
+        val dnsServers = dns.dnsIp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        var lastError = ""
 
         if (ordered.isEmpty()) {
             error("No servers available for ${gateway.name}. Tap 'Scan Now'.")
         }
 
         for ((idx, relay) in ordered.withIndex()) {
-            val ovpnText = provisioner.decodeAndPatchOvpn(relay, dns) ?: continue
+            val ovpnText = provisioner.decodeAndPatchOvpn(relay) ?: continue
             val pingTag = if (relay.measuredPingMs > 0) "${relay.measuredPingMs}ms" else "live"
             val nodeTitle = "${relay.countryLong} • ${relay.ip} ($pingTag)"
             _uiState.update {
@@ -413,23 +423,25 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             openVpnManager.stop()
-            delay(350L)
-            openVpnManager.start(relay.countryLong, ovpnText)
+            delay(600L)
+            openVpnManager.start(relay.countryLong, ovpnText, dnsServers)
 
-            // Wait up to 11s checking both in-process MnOpenVpnBus state AND OS TRANSPORT_VPN
+            // Volunteer servers can need 10-20s for the TLS handshake. Only the engine's own
+            // CONNECTED event counts (another VPN app being active must not look like success).
             var connected = false
-            repeat(22) { step ->
+            for (step in 0 until 50) {
                 delay(500L)
                 val busSnap = openVpnManager.busState.value
-                if (busSnap.state == OvpnState.CONNECTED || (step >= 2 && isSystemVpnTransportActive())) {
+                if (busSnap.state == OvpnState.CONNECTED) {
                     connected = true
-                    return@repeat
+                    break
                 }
                 if (busSnap.state == OvpnState.ERROR) {
-                    return@repeat
+                    lastError = busSnap.lastError
+                    break
                 }
-                if (busSnap.state == OvpnState.DISCONNECTED && step >= 4) {
-                    return@repeat
+                if (busSnap.state == OvpnState.DISCONNECTED && step >= 6) {
+                    break
                 }
             }
 
@@ -442,16 +454,8 @@ class VpnViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         openVpnManager.stop()
-        error("Servers did not respond. Tap 'Scan Now' or try 'Auto Best'.")
-    }
-
-    private fun isSystemVpnTransportActive(): Boolean {
-        return runCatching {
-            val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
-            cm.allNetworks.any { net ->
-                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            }
-        }.getOrDefault(false)
+        val reason = if (lastError.isNotBlank()) " Last error: ${lastError.take(160)}" else ""
+        error("Servers did not respond. Tap 'Scan Now' or try another country.$reason")
     }
 
     private fun onTunnelConnected(label: String, isOpenVpn: Boolean) {
