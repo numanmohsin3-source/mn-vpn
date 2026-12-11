@@ -13,8 +13,6 @@ jobs:
           curl -fsSL https://repo1.maven.org/maven2/io/github/tim06/openvpn/1.1.3/openvpn-1.1.3.pom
           unzip -oq lib.aar -d aar && ls -R aar | head -40
           unzip -oq aar/classes.jar -d cls
-          ls cls/net/openvpn/ovpn3 | head -100
-          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_OpenVPNClient
-          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_Config | head -80
-          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_TransportStats || true
-          for so in $(find aar/jni -name '*.so'); do echo "$so"; strings "$so" | grep -iE "^OpenVPN core 3|core [0-9]+\.[0-9]+|openvpn3 [0-9]" | head -3; done
+          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_TunBuilderBase | grep -v "swig\|CPtr\|finalize\|delete"
+          javap -cp aar/classes.jar net.openvpn.ovpn3.ClientAPI_Config | grep -i "legacy\|nonpref\|dns\|allow\|tls"
+          strings aar/jni/arm64-v8a/libovpn3.so | grep -E "OpenVPN core|core_version|^3\.[0-9]+(\.[0-9]+)?|dns_options|set_dns|session_name failed|tun_builder_[a-z_]+ failed" | sort -u | head -40
